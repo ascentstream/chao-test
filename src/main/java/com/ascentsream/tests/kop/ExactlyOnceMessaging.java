@@ -21,21 +21,21 @@ import com.ascentsream.tests.kop.common.PulsarClientUtils;
 import com.ascentsream.tests.kop.task.ConsumerTask;
 import com.ascentsream.tests.kop.task.ProducerTransactionTask;
 import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Paths;
 import java.time.Duration;
-import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Arrays;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import org.apache.kafka.clients.admin.AdminClient;
-import org.apache.kafka.clients.admin.NewTopic;
-import org.apache.kafka.common.config.TopicConfig;
 import org.apache.pulsar.client.admin.PulsarAdmin;
 import org.apache.pulsar.common.policies.data.RetentionPolicies;
 import org.slf4j.Logger;
@@ -44,10 +44,21 @@ import org.slf4j.LoggerFactory;
 public class ExactlyOnceMessaging {
     private static final Logger log = LoggerFactory.getLogger(ExactlyOnceMessaging.class);
 
-    public static void main(String[] args) throws ExecutionException, InterruptedException, IOException {
-        long startTime = System.currentTimeMillis();
+    public static void main(String[] args) {
+        boolean checkSuc = false;
+        try {
+            checkSuc = run();
+        } catch (Exception e) {
+            log.error("test aborted by unexpected error", e);
+        }
+        // CI greps this line: it must be printed even when setup or the analysis failed
+        log.info("chao test result : {}.", checkSuc);
+        System.exit(checkSuc ? 0 : 1);
+    }
+
+    private static boolean run() throws ExecutionException, InterruptedException, IOException {
         String originMsgFilePrefix = DATA_ROOT_PATH + "/chao_test/origin/";
-        String consumerMsgFile = DATA_ROOT_PATH+ "/chao_test/exactly-once/consumer/" + "revive-messaging.csv";
+        String consumerMsgFile = DATA_ROOT_PATH + "/chao_test/exactly-once/consumer/" + "revive-messaging.csv";
         String producerOffsetFile = DATA_ROOT_PATH + "/chao_test/exactly-once/producer/" + "offset.csv";
         int msgCount = Integer.parseInt(System.getProperty("send.msg.count", "1000"));
         int partitionNum = Integer.parseInt(System.getProperty("topic.partition", "10"));
@@ -55,38 +66,62 @@ public class ExactlyOnceMessaging {
         String pulsarWebUrl = System.getProperty("pulsar.web.url", "http://pulsar-asp-proxy-headless:8080");
         String topicStr = System.getProperty("topic", "transaction-1,transaction-2");
         String group = System.getProperty("kafka.group.id", "group-1");
-        long maxWaitingTime = Long.parseLong(System.getProperty("max.waiting.time", String.valueOf(10 * 60 )));
+        long maxWaitingTime = Long.parseLong(System.getProperty("max.waiting.time", String.valueOf(10 * 60)));
 
+        String[] topics = DataUtil.parseTopics(topicStr);
         Map<String, List<String>> producerMessages = new HashMap<>();
         AdminClient kafkaAdmin = KafkaClientUtils.createKafkaAdmin(bootstrapServers);
-        String[] topics = topicStr.split(",");
-        BlockingQueue<String> receiveQueue = new LinkedBlockingQueue<>(msgCount * topics.length * 2);
-        BlockingQueue<String> sendQueue = new LinkedBlockingQueue<>(msgCount * topics.length * 2);
+        // unbounded on purpose: under pathological redelivery a bounded queue would block
+        // the consumer thread inside put(), wakeup() cannot interrupt that, and rows put
+        // after the final drain would be lost from the csv
+        BlockingQueue<String> receiveQueue = new LinkedBlockingQueue<>();
+        BlockingQueue<String> sendQueue = new LinkedBlockingQueue<>();
         PulsarAdmin pulsarAdmin = PulsarClientUtils.createPulsarAdmin(pulsarWebUrl);
-        int startValue =0 ;
+        // never analyze stale output files from a previous run
+        Files.deleteIfExists(Paths.get(consumerMsgFile));
+        Files.deleteIfExists(Paths.get(producerOffsetFile));
+        int startValue = 0;
         for (int i = 0; i < topics.length; i++) {
             String topic = topics[i];
             if (kafkaAdmin.listTopics().names().get().contains(topic)) {
                 kafkaAdmin.deleteTopics(Collections.singleton(topic)).all().get();
                 Thread.sleep(3000);
             }
-            NewTopic newTopic = new NewTopic(topic, partitionNum, (short) 2);
-            Map<String, String> topicConfig = new HashMap<>();
-            topicConfig.put(TopicConfig.RETENTION_MS_CONFIG, String.valueOf(10 * 60 * 1000L));
-            newTopic.configs(topicConfig);
-            try {
-                pulsarAdmin.topics().createPartitionedTopic(topic, partitionNum);
-                pulsarAdmin.topicPolicies().setRetention(topic, new RetentionPolicies(-1, -1));
-            } catch (Exception e) {
-                log.error("createPartitionedTopic error : ", e);
+            boolean topicCreated = false;
+            for (int attempt = 1; attempt <= 30 && !topicCreated; attempt++) {
+                try {
+                    pulsarAdmin.topics().createPartitionedTopic(topic, partitionNum);
+                    topicCreated = true;
+                } catch (Exception e) {
+                    log.warn("create topic {} attempt {}/30 failed: {}", topic, attempt, e.getMessage());
+                    Thread.sleep(1000);
+                }
+            }
+            if (!topicCreated) {
+                throw new IOException("failed to create topic " + topic + " after 30 attempts, abort test");
+            }
+            boolean retentionSet = false;
+            for (int attempt = 1; attempt <= 3 && !retentionSet; attempt++) {
+                try {
+                    pulsarAdmin.topicPolicies().setRetention(topic, new RetentionPolicies(-1, -1));
+                    retentionSet = true;
+                } catch (Exception e) {
+                    log.warn("set retention for topic {} attempt {}/3 failed: {}",
+                            topic, attempt, e.getMessage());
+                    Thread.sleep(1000);
+                }
+            }
+            if (!retentionSet) {
+                throw new IOException("failed to set retention for topic " + topic + ", abort test");
             }
             String originMsgFile = originMsgFilePrefix + "messaging-key-" + i + ".csv";
             DataUtil.createTestData(originMsgFile, "transaction" + i, partitionNum, msgCount, startValue);
             producerMessages.put(topic, DataUtil.readToListFromFile(originMsgFile, true));
-            startValue = msgCount;
+            // accumulate so every topic gets a distinct value range even with 3+ topics
+            startValue += msgCount;
         }
         int msgTotalNum = 0;
-        for (String topic : topics ) {
+        for (String topic : topics) {
             msgTotalNum += producerMessages.get(topic).size();
         }
         AtomicInteger sendCount = new AtomicInteger();
@@ -101,55 +136,74 @@ public class ExactlyOnceMessaging {
         producerTask.start();
         consumerTask.start();
         Thread.sleep(5000);
+        // the wait budget covers the run itself, not the topic setup above
+        long runStartTime = System.currentTimeMillis();
         ConsumerGroupsCli consumerGroupsCli = new ConsumerGroupsCli(kafkaAdmin);
         while (true) {
-            long waitingTime = (System.currentTimeMillis() - startTime);
+            long waitingTime = (System.currentTimeMillis() - runStartTime);
             if (waitingTime > maxWaitingTime * 1000) {
-                log.info("Waiting for {} exceed {} s, will exit!", waitingTime, maxWaitingTime);
-                producerTask.setDone(true);
-                Thread.sleep(10 * 1000);
+                log.info("Waiting for {} s exceed {} s, will exit!", waitingTime / 1000, maxWaitingTime);
                 break;
             }
             log.info("group[{}] received msg count {} ", group, consumedCount.get());
             try {
                 AtomicLong lagCount = new AtomicLong();
-                KafkaClientUtils.printGroupLag(consumerGroupsCli, group, lagCount);
-                if (lagCount.get() == 0L && consumedCount.get() >= msgTotalNum && producerTask.isDone()) {
-                    Thread.sleep(10000);
+                AtomicLong unknownLagCount = new AtomicLong();
+                KafkaClientUtils.printGroupLag(consumerGroupsCli, group, lagCount, null, null, unknownLagCount);
+                boolean producerFinishedWithSkips =
+                        producerTask.isDone() && producerTask.getSendFailedCount().get() > 0;
+                if (producerTask.isDone() && lagCount.get() == 0L && unknownLagCount.get() == 0L
+                        && (consumedCount.get() >= msgTotalNum || producerFinishedWithSkips)) {
+                    if (producerFinishedWithSkips && consumedCount.get() < msgTotalNum) {
+                        log.warn("producer finished with {} skipped messages (ambiguous commits), "
+                                + "stop waiting for them", producerTask.getSendFailedCount().get());
+                    }
                     break;
                 }
             } catch (Exception e) {
-                log.error( "printGroupLag error, ", e);
+                log.error("printGroupLag error, ", e);
             }
             Thread.sleep(3000);
         }
-        log.info("group[{}] received msg count {} ", group, consumedCount.get());
+        // stop the producer worker (no-op if already done) and wait for its offset file
+        producerTask.setDone(true);
+        if (!producerTask.awaitResultFile(180_000)) {
+            log.warn("producer offset file was not written within 180s");
+        }
+        // stop and join the consumers BEFORE draining the queue, otherwise rows
+        // appended by a still-running poll loop would be lost from the csv
+        consumerTask.close();
 
+        log.info("group[{}] received msg count {} ", group, consumedCount.get());
         DataUtil.writeQueueToFile(receiveQueue, consumerMsgFile, "partition,offset,key,value,topic");
 
         log.info("\n*************exactly once test end *************\n");
         log.info("*************results analysis*************");
-        log.info("number of original messages : {}", msgTotalNum);
-        log.info("number of successfully sent messages : {}", DataUtil.getTotalLines(producerOffsetFile));
-        log.info("number of successful consumption : {}", DataUtil.getTotalLines(consumerMsgFile));
-
-        boolean checkProduceSuc = DataUtil.checkSendOffsetIncrement(producerOffsetFile);
-        log.info("check whether the sent offset is increasing : {}" , checkProduceSuc);
-        boolean checkSuc = DataUtil.checkExactlyConsumer(producerMessages, producerOffsetFile, consumerMsgFile);
-        log.info("chao test result : {}.", checkSuc);
+        boolean checkProduceSuc = false;
+        boolean checkSuc = false;
         try {
-            consumerTask.close();
-            for (String topic : topics ) {
+            log.info("number of original messages : {}", msgTotalNum);
+            log.info("number of successfully sent messages : {}", DataUtil.getTotalLines(producerOffsetFile));
+            log.info("number of successful consumption : {}", DataUtil.getTotalLines(consumerMsgFile));
+            checkProduceSuc = DataUtil.checkSendOffsetIncrement(producerOffsetFile);
+            log.info("check whether the sent offset is increasing : {}", checkProduceSuc);
+            // producer-side check gates the verdict too: non-incrementing offsets are
+            // an exactly-once violation even if the consumer-side multiset matches
+            checkSuc = checkProduceSuc
+                    && DataUtil.checkExactlyConsumer(producerMessages, producerOffsetFile, consumerMsgFile);
+        } catch (Exception e) {
+            log.error("results analysis error", e);
+            checkSuc = false;
+        }
+        try {
+            for (String topic : topics) {
                 log.info("Skip unload/delete topic {}.", topic);
-//                PulsarClientUtils.printInternalStats(pulsarAdmin, topic);
-//                kafkaAdmin.deleteTopics(Collections.singleton(topic)).all();
             }
             kafkaAdmin.close(Duration.ofMillis(10000));
             pulsarAdmin.close();
-            System.exit(0);
         } catch (Exception e) {
             log.error("clean resource error, ", e);
-            System.exit(1);
         }
+        return checkSuc;
     }
 }

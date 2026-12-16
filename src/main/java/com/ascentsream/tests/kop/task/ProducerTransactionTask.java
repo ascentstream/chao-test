@@ -9,6 +9,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.BlockingQueue;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -16,8 +17,6 @@ import lombok.Data;
 import org.apache.kafka.clients.producer.KafkaProducer;
 import org.apache.kafka.clients.producer.ProducerRecord;
 import org.apache.kafka.clients.producer.RecordMetadata;
-import org.apache.kafka.common.errors.InvalidPidMappingException;
-import org.apache.kafka.common.errors.InvalidTxnStateException;
 import org.apache.kafka.common.errors.OutOfOrderSequenceException;
 import org.apache.kafka.common.errors.ProducerFencedException;
 import org.apache.kafka.common.errors.TimeoutException;
@@ -35,7 +34,13 @@ public class ProducerTransactionTask {
     private final BlockingQueue<String> sendQueue;
     private final AtomicInteger sendCount;
     private final String producerOffsetFile;
+    // batches skipped because their commit outcome is unknown (avoid resending them:
+    // if the EndTxn actually succeeded broker-side, a resend would publish duplicates)
+    private final AtomicInteger sendFailedCount = new AtomicInteger();
+    // signalled after the monitor thread has written the offset file
+    private final CountDownLatch resultFileReady = new CountDownLatch(1);
     private volatile boolean isDone = false;
+    private volatile Thread sendWorker;
 
     public ProducerTransactionTask(String bootstrapServers, String transactionalId, String[] topics,
                                    Map<String, List<String>> producerMessages,
@@ -53,121 +58,243 @@ public class ProducerTransactionTask {
     }
 
     public void start() {
-        AtomicInteger sendFailedCount = new AtomicInteger();
-        producer.initTransactions();
-        new Thread(new Runnable() {
-            @Override
-            public void run() {
-                int oneTopicSendNum = producerMessages.get(topics[0]).size();
-                for (int i = 0; i < oneTopicSendNum; i++) {
-                    try {
-                        producer.beginTransaction();
-                        List<Future<RecordMetadata>> futures = new ArrayList<>();
-                        Map<String , Integer> values = new HashMap<>();
-                        for (String topic : topics) {
-                            String msgStr = producerMessages.get(topic).get(i);
-                            String[] objMsg = msgStr.split(",");
-                            String key = null;
-                            int value = -1;
-                            if (objMsg.length > 1) {
-                                key = objMsg[0];
-                                value = Integer.valueOf(objMsg[1]);
-                            } else {
-                                value = Integer.valueOf(objMsg[0]);
-                            }
-                            int finalValue = value;
-                            values.put(topic, finalValue);
-                            Future<RecordMetadata> future =
-                                    producer.send(new ProducerRecord<String, Integer>(topic, finalValue));
-                            futures.add(future);
-                        }
-                        List<RecordMetadata> recordMetadatas = new ArrayList<>();
-                        for (Future<RecordMetadata> future : futures) {
-                            recordMetadatas.add(future.get(10, TimeUnit.SECONDS));
-                        }
-                        producer.commitTransaction();
-                        recordMetadatas.forEach(metadata -> {
-                            sendCount.incrementAndGet();
-                            sendQueue.add(
-                                    metadata.partition() + "," + metadata.offset() + ","
-                                            + values.get(metadata.topic()) + "," + metadata.topic());
-                        });
-                    } catch (ProducerFencedException | OutOfOrderSequenceException e) {
-                        creatProducer();
-                    } catch (Exception e) {
-                        log.error("error, ", e);
-                        if (isDone) {
-                            break;
-                        }
-                        try {
-                            int retry = 0;
-                            while (true) {
-                                if (isDone) {
-                                    break;
-                                }
-                                try {
-                                    retry++;
-                                    producer.abortTransaction();
-                                    break;
-                                } catch (TimeoutException ex) {
-                                    log.warn("abortTransaction timeOut, will retry {}, ", retry, ex);
-                                }
-                            }
-                        } catch (Exception ex) {
-                            log.error("abortTransaction error, ", ex);
-                            creatProducer();
-                        }
-
-                        --i;
-                        try {
-                            Thread.sleep(1000);
-                        } catch (InterruptedException ex) {
-                            throw new RuntimeException(ex);
-                        }
-                    }
-                }
-            }
-        }).start();
-        new Thread(new Runnable() {
-            @Override
-            public void run() {
-                int oneTopicSendNum = producerMessages.get(topics[0]).size();
-                int sendAllNum = oneTopicSendNum * topics.length;
-                while ((sendCount.get() + sendFailedCount.get()) < sendAllNum && !isDone) {
-                    try {
-                        log.info("sending msg : suc {}, failed {}, total {}.",
-                                sendCount.get(), sendFailedCount.get(), sendAllNum);
-                        Thread.sleep(3000);
-                    } catch (InterruptedException e) {
-                        log.error("InterruptedException ", e);
-                    }
-                }
-                isDone = true;
-                log.info("sent msg : suc {}, failed {}, total {}.", sendCount.get(), sendFailedCount.get(), sendAllNum);
+        // bounded startup retries: main() is blocked inside this call, so an unbounded
+        // loop here would hang the whole test with no max.waiting.time protection
+        RuntimeException initFailure = null;
+        for (int attempt = 1; attempt <= 5; attempt++) {
+            try {
+                producer.initTransactions();
+                initFailure = null;
+                break;
+            } catch (Exception e) {
+                log.error("initTransactions attempt {}/5 error", attempt, e);
+                initFailure = new IllegalStateException("initTransactions failed", e);
                 try {
-                    DataUtil.writeQueueToFile(sendQueue, producerOffsetFile, "partition,offset,value,topic" );
-                } catch (IOException e) {
-                    throw new RuntimeException(e);
+                    producer.close(Duration.ofMillis(30000));
+                } catch (Exception closeEx) {
+                    log.warn("close producer after failed initTransactions error", closeEx);
                 }
-                producer.close();
+                producer = getKafkaProducer(bootstrapServers, transactionalId);
             }
-        }).start();
+        }
+        if (initFailure != null) {
+            throw initFailure;
+        }
+        sendWorker = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                sendAllBatches();
+            }
+        }, "txn-send-worker");
+        sendWorker.start();
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                monitorSend();
+            }
+        }, "txn-send-monitor").start();
     }
 
-    private void creatProducer() {
-        while (true) {
-            if (isDone) {
+    /**
+     * Wait until the monitor thread has written the producer offset file.
+     *
+     * @return true if the file was written within the timeout
+     */
+    public boolean awaitResultFile(long timeoutMs) throws InterruptedException {
+        return resultFileReady.await(timeoutMs, TimeUnit.MILLISECONDS);
+    }
+
+    private void sendAllBatches() {
+        int oneTopicSendNum = producerMessages.get(topics[0]).size();
+        for (int i = 0; i < oneTopicSendNum && !isDone; i++) {
+            Map<String, Integer> values = new HashMap<>();
+            List<Future<RecordMetadata>> futures = new ArrayList<>();
+            List<RecordMetadata> recordMetadatas = new ArrayList<>();
+            boolean retry = false;
+            boolean skip = false;
+
+            try {
+                producer.beginTransaction();
+                for (String topic : topics) {
+                    String msgStr = producerMessages.get(topic).get(i);
+                    String[] objMsg = msgStr.split(",");
+                    int value;
+                    if (objMsg.length > 1) {
+                        value = Integer.valueOf(objMsg[1]);
+                    } else {
+                        value = Integer.valueOf(objMsg[0]);
+                    }
+                    values.put(topic, value);
+                    futures.add(producer.send(new ProducerRecord<String, Integer>(topic, value)));
+                }
+                for (Future<RecordMetadata> future : futures) {
+                    recordMetadatas.add(future.get(10, TimeUnit.SECONDS));
+                }
+            } catch (ProducerFencedException | OutOfOrderSequenceException e) {
+                log.warn("batch {} fenced, will recreate producer and retry this batch", i, e);
+                creatProducer();
+                retry = true;
+            } catch (Exception e) {
+                log.error("send batch {} error", i, e);
+                if (!isDone) {
+                    abortOrRecreate();
+                    retry = true;
+                } else {
+                    skip = true;
+                }
+            }
+
+            if (!retry && !skip) {
+                try {
+                    producer.commitTransaction();
+                } catch (ProducerFencedException | OutOfOrderSequenceException e) {
+                    log.warn("commit of batch {} fenced, will recreate producer and retry this batch", i, e);
+                    creatProducer();
+                    retry = true;
+                } catch (TimeoutException e) {
+                    // Ambiguous outcome: the EndTxn may still complete broker-side. Do NOT
+                    // resend this batch - if the commit actually succeeded, a resend would
+                    // publish duplicates and break exactly-once semantics ourselves.
+                    log.error("commit of batch {} timed out, outcome is unknown, skip this batch ({} messages)",
+                            i, topics.length, e);
+                    sendFailedCount.addAndGet(topics.length);
+                    skip = true;
+                } catch (Exception e) {
+                    log.error("commit batch {} error", i, e);
+                    if (!isDone) {
+                        abortOrRecreate();
+                        retry = true;
+                    } else {
+                        skip = true;
+                    }
+                }
+            }
+
+            if (retry) {
+                i--;
+                try {
+                    Thread.sleep(1000);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    break;
+                }
+                continue;
+            }
+            if (skip) {
+                continue;
+            }
+
+            final List<RecordMetadata> metadatas = recordMetadatas;
+            final Map<String, Integer> sentValues = values;
+            // enqueue BEFORE counting, so sendCount == total implies the queue holds everything;
+            // on interrupt the row is lost, so count it as failed to keep the monitor's
+            // exit condition (sendCount + sendFailedCount == total) reachable
+            metadatas.forEach(metadata -> {
+                try {
+                    sendQueue.put(metadata.partition() + "," + metadata.offset() + ","
+                            + sentValues.get(metadata.topic()) + "," + metadata.topic());
+                    sendCount.incrementAndGet();
+                } catch (InterruptedException ex) {
+                    Thread.currentThread().interrupt();
+                    sendFailedCount.incrementAndGet();
+                }
+            });
+        }
+        log.info("send worker finished: sent {}, skipped(ambiguous commit) {}, isDone {}",
+                sendCount.get(), sendFailedCount.get(), isDone);
+    }
+
+    private void monitorSend() {
+        int oneTopicSendNum = producerMessages.get(topics[0]).size();
+        int sendAllNum = oneTopicSendNum * topics.length;
+        while ((sendCount.get() + sendFailedCount.get()) < sendAllNum && !isDone) {
+            try {
+                log.info("sending msg : suc {}, failed {}, total {}.",
+                        sendCount.get(), sendFailedCount.get(), sendAllNum);
+                Thread.sleep(3000);
+            } catch (InterruptedException e) {
+                // break, not re-interrupt-and-continue: sleeping with the flag set
+                // would throw immediately and turn this loop into a hot spin
+                log.warn("send monitor interrupted, stop monitoring");
+                Thread.currentThread().interrupt();
                 break;
             }
+        }
+        isDone = true;
+        // wait for the worker to fully stop before draining the queue,
+        // otherwise rows appended after the drain would be lost from the file
+        if (sendWorker != null) {
+            try {
+                sendWorker.join(180_000);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+            if (sendWorker.isAlive()) {
+                log.warn("send worker still running after 180s, offset file may be incomplete");
+            }
+        }
+        log.info("sent msg : suc {}, failed {}, total {}.",
+                sendCount.get(), sendFailedCount.get(), sendAllNum);
+        try {
+            DataUtil.writeQueueToFile(sendQueue, producerOffsetFile, "partition,offset,value,topic");
+        } catch (IOException e) {
+            log.error("write producer offset file {} error", producerOffsetFile, e);
+        } finally {
+            resultFileReady.countDown();
+        }
+        producer.close();
+    }
+
+    /**
+     * Recreate the producer. The SAME transactional id is reused on purpose: a stable
+     * id is what makes initTransactions bump the epoch, fence any zombie instance and
+     * deterministically abort its incomplete transaction - that is the exactly-once
+     * fencing guarantee this test is supposed to exercise.
+     */
+    private void creatProducer() {
+        while (!isDone) {
             try {
                 producer.close(Duration.ofMillis(30000));
-                producer = getKafkaProducer(bootstrapServers, String.valueOf(System.nanoTime()));
-                producer.initTransactions();
-                log.info("recreate producer success");
-                break;
             } catch (Exception ex) {
-                log.error("recreate producer error,", ex);
+                log.warn("close old producer error", ex);
             }
+            try {
+                producer = getKafkaProducer(bootstrapServers, transactionalId);
+                producer.initTransactions();
+                log.info("recreate producer with transactional id {} success", transactionalId);
+                return;
+            } catch (Exception ex) {
+                log.error("recreate producer error, will retry", ex);
+                try {
+                    Thread.sleep(1000);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    return;
+                }
+            }
+        }
+        log.warn("give up recreating producer, isDone is set");
+    }
+
+    private void abortOrRecreate() {
+        try {
+            int retry = 0;
+            while (!isDone) {
+                try {
+                    retry++;
+                    producer.abortTransaction();
+                    return;
+                } catch (TimeoutException ex) {
+                    log.warn("abortTransaction timeOut, will retry {}, ", retry, ex);
+                } catch (ProducerFencedException | OutOfOrderSequenceException ex) {
+                    log.warn("abort fenced, will recreate producer", ex);
+                    creatProducer();
+                    return;
+                }
+            }
+        } catch (Exception ex) {
+            log.error("abortTransaction error, will recreate producer", ex);
+            creatProducer();
         }
     }
 }

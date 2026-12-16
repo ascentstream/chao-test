@@ -23,6 +23,8 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -75,6 +77,24 @@ public class DataUtil {
 
 
     /**
+     * Parse a comma separated topic list, trimming whitespace and dropping empty elements.
+     *
+     * @param topicStr comma separated topic names, e.g. "transaction-1, transaction-2"
+     * @return array of non-blank topic names
+     * @throws IllegalArgumentException if no valid topic name remains
+     */
+    public static String[] parseTopics(String topicStr) {
+        String[] topics = Arrays.stream(topicStr.split(","))
+                .map(String::trim)
+                .filter(s -> !s.isEmpty())
+                .toArray(String[]::new);
+        if (topics.length == 0) {
+            throw new IllegalArgumentException("No valid topic name in topic list: '" + topicStr + "'");
+        }
+        return topics;
+    }
+
+    /**
      * Reading file contents as list .
      *
      * @param fileName the file name where the test data is stored
@@ -106,14 +126,15 @@ public class DataUtil {
         try (BufferedWriter writer = new BufferedWriter(new FileWriter(fileName))) {
             writer.write(title);
             writer.newLine();
-            while (!queue.isEmpty()) {
-                String str = queue.poll();
+            List<String> buffer = new ArrayList<>();
+            queue.drainTo(buffer);
+            for (String str : buffer) {
                 writer.write(str);
                 writer.newLine();
             }
             log.info("write file {} success.", fileName);
         } catch (IOException e) {
-            log.info("write file {} error.", fileName, e);
+            log.error("write file {} error.", fileName, e);
         }
     }
 
@@ -186,48 +207,73 @@ public class DataUtil {
     }
 
     /**
-     * check Exactly Consumer.
+     * check Exactly Consumer: the received records must match the produced records
+     * per topic as a multiset (every value exactly once per topic). Duplicate
+     * deliveries, lost messages and unexpected values all fail the check.
      *
-     * @param producerMessages
-     *
-     * @param producerOffsetFile [partition, offset]
-     *      0,1
-     *      0,2
-     * @param consumerMsgFile [partition, offset, key , value]
-     *      0,1,key_8,999
-     *      0,2,key_9,1000
-     * @return boolean
+     * @param producerMessages topic -> origin "key,value" records
+     * @param producerOffsetFile unused here; producer-side offsets are verified
+     *                           separately by checkSendOffsetIncrement
+     * @param consumerMsgFile [partition, offset, key, value, topic]
+     *      0,1,key_8,999,transaction-1
+     *      0,2,key_9,1000,transaction-2
+     * @return boolean true only when every topic received exactly its produced values
      *
      */
     public static boolean checkExactlyConsumer(Map<String, List<String>> producerMessages, String producerOffsetFile,
-                                               String consumerMsgFile) throws IOException {
+                                               String consumerMsgFile) {
 
-        List<String> originMessages = new ArrayList<>();
-        producerMessages.values().forEach(producerMessage -> originMessages.addAll(producerMessage));
-        List<String> consumerMessages = readToListFromFile(consumerMsgFile, true);
+        // expected: topic -> value -> count, built from the origin data
+        Map<String, Map<Integer, Long>> expected = new HashMap<>();
+        producerMessages.forEach((topic, messages) -> messages.forEach(str ->
+                expected.computeIfAbsent(topic, __ -> new HashMap<>())
+                        .merge(Integer.valueOf(str.split(",")[1]), 1L, Long::sum)));
 
-        List<Integer> producerMsgs = new ArrayList<>();
-        List<Integer> consumerMsgs = new ArrayList<>();
-
-
-        originMessages.forEach(str -> producerMsgs.add(Integer.valueOf(str.split(",")[1])));
-        consumerMessages.forEach(str -> {
-            String[] array = str.split(",");
-            int value = Integer.parseInt(array[3]);
-            if (consumerMsgs.contains(value)) {
-                log.warn("Repeating messages {}", str);
+        // actual: topic -> value -> count, built from the consumer output csv
+        Map<String, Map<Integer, Long>> actual = new HashMap<>();
+        int receivedTotal = 0;
+        try {
+            for (String str : readToListFromFile(consumerMsgFile, true)) {
+                String[] array = str.split(",");
+                if (array.length < 5) {
+                    log.warn("Malformed consumer record, skip: {}", str);
+                    continue;
+                }
+                String topic = array[4];
+                int value = Integer.parseInt(array[3]);
+                actual.computeIfAbsent(topic, __ -> new HashMap<>()).merge(value, 1L, Long::sum);
+                receivedTotal++;
             }
-            consumerMsgs.add(value);
+        } catch (IOException e) {
+            log.error("read consumer output file {} error", consumerMsgFile, e);
+            return false;
+        }
 
-        });
+        int originTotal = producerMessages.values().stream().mapToInt(List::size).sum();
+        log.info("number of original data : {}", originTotal);
+        log.info("number of received data : {}", receivedTotal);
 
-        boolean ret = producerMsgs.size() == originMessages.size() && consumerMsgs.containsAll(producerMsgs)
-                && producerMsgs.containsAll(consumerMsgs);
-        log.info("number of original data : {}", producerMsgs.size());
-        producerMsgs.removeAll(consumerMsgs);
-        log.info("number of receive data : {}", consumerMsgs.size());
-        log.info("number of loss data num: {}", producerMsgs.size());
-        log.info("number of loss data : {}", producerMsgs);
+        // log every mismatch: lost (received less), repeating (received more)
+        expected.forEach((topic, valueCounts) -> valueCounts.forEach((value, expectCount) -> {
+            long actualCount = actual.getOrDefault(topic, Collections.emptyMap()).getOrDefault(value, 0L);
+            if (actualCount < expectCount) {
+                log.warn("lost data: topic {}, value {}, expected count {}, received count {}",
+                        topic, value, expectCount, actualCount);
+            } else if (actualCount > expectCount) {
+                log.warn("repeating messages: topic {}, value {}, expected count {}, received count {}",
+                        topic, value, expectCount, actualCount);
+            }
+        }));
+        // log values or topics that were never produced
+        actual.forEach((topic, valueCounts) -> valueCounts.forEach((value, actualCount) -> {
+            long expectCount = expected.getOrDefault(topic, Collections.emptyMap()).getOrDefault(value, 0L);
+            if (expectCount == 0) {
+                log.warn("unexpected data: topic {}, value {}, count {}", topic, value, actualCount);
+            }
+        }));
+
+        boolean ret = expected.equals(actual);
+        log.info("exactly once check (per topic, multiset comparison) : {}", ret);
         return ret;
     }
 

@@ -48,6 +48,12 @@ public final class KafkaClientUtils {
                 return new KafkaConsumer<String, Integer>(props);
             } catch (Exception e) {
                 log.error("new KafkaConsumer error, ", e );
+                try {
+                    Thread.sleep(1000);
+                } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                    throw new IllegalStateException("interrupted while creating KafkaConsumer", ie);
+                }
             }
         }
     }
@@ -57,7 +63,13 @@ public final class KafkaClientUtils {
             try {
                 return new KafkaProducer<String, Integer>(props);
             } catch (Exception e) {
-                log.error("new KafkaConsumer error, ", e );
+                log.error("new KafkaProducer error, ", e );
+                try {
+                    Thread.sleep(1000);
+                } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                    throw new IllegalStateException("interrupted while creating KafkaProducer", ie);
+                }
             }
         }
     }
@@ -167,23 +179,46 @@ public final class KafkaClientUtils {
 
 
     public static void printGroupLag(ConsumerGroupsCli consumerGroupsCli, String group, AtomicLong lagCount) {
-        printGroupLag(consumerGroupsCli, group, lagCount, null, null);
+        printGroupLag(consumerGroupsCli, group, lagCount, null, null, new AtomicLong());
     }
-
 
     public static void printGroupLag(ConsumerGroupsCli consumerGroupsCli, String group,
                                      AtomicLong lagCount, Map<Integer, Long> consumerLagOffsets,
                                      AtomicLong offsetSum) {
+        printGroupLag(consumerGroupsCli, group, lagCount, consumerLagOffsets, offsetSum, new AtomicLong());
+    }
+
+    /**
+     * Sum the group lag into lagCount. Partitions without a committed offset report a
+     * null lag; each of them increments unknownLagCount instead of being silently
+     * skipped, so callers can refuse to treat "lag 0" as caught-up while any partition
+     * has unknown progress.
+     */
+    public static void printGroupLag(ConsumerGroupsCli consumerGroupsCli, String group,
+                                     AtomicLong lagCount, Map<Integer, Long> consumerLagOffsets,
+                                     AtomicLong offsetSum, AtomicLong unknownLagCount) {
         TreeMap<String, Pair<String, List<ConsumerGroupsCli.PartitionAssignmentState>>> lags =
                 consumerGroupsCli.collectGroupOffsets(Arrays.asList(group));
-        log.info("get group[{}] status : {} ", group, lags.get(group).getKey());
+        Pair<String, List<ConsumerGroupsCli.PartitionAssignmentState>> groupLag = lags.get(group);
+        if (groupLag == null) {
+            log.warn("group[{}] not returned by describeConsumerGroups, lag unknown", group);
+            unknownLagCount.incrementAndGet();
+            return;
+        }
+        log.info("get group[{}] status : {} ", group, groupLag.getKey());
         try {
-            if (lags.get(group) != null && lags.get(group).getValue() != null) {
-                lags.get(group).getValue().forEach(partitionAssignmentState -> {
-                    long logEndOffset = partitionAssignmentState.logEndOffset();
-                    if (partitionAssignmentState.lag() == null) {
+            if (groupLag.getValue() != null) {
+                groupLag.getValue().forEach(partitionAssignmentState -> {
+                    // check nulls BEFORE unboxing: a null lag or logEndOffset means the
+                    // partition's progress is unknown and must not be treated as caught-up
+                    if (partitionAssignmentState.lag() == null || partitionAssignmentState.logEndOffset() == null) {
+                        log.warn("group[{}] topic {} partition {} has no committed offset or no end offset, "
+                                + "lag unknown", group, partitionAssignmentState.topic(),
+                                partitionAssignmentState.partition());
+                        unknownLagCount.incrementAndGet();
                         return;
                     }
+                    long logEndOffset = partitionAssignmentState.logEndOffset();
                     long lag = partitionAssignmentState.lag();
                     long offset = partitionAssignmentState.offset();
                     lagCount.addAndGet(lag);

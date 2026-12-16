@@ -22,6 +22,7 @@ import org.apache.kafka.clients.consumer.ConsumerRecord;
 import org.apache.kafka.clients.consumer.ConsumerRecords;
 import org.apache.kafka.clients.consumer.KafkaConsumer;
 import org.apache.kafka.common.TopicPartition;
+import org.apache.kafka.common.errors.WakeupException;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -30,7 +31,8 @@ public class ConsumerThread extends Thread {
     private static final Logger log = LoggerFactory.getLogger(ConsumerThread.class);
     private final KafkaConsumer<String, Integer> consumer;
     private final ConsumerTask consumerTask;
-    private boolean running = false;
+    // volatile: written by the closing thread, read by this poll loop
+    private volatile boolean running = false;
 
     public ConsumerThread(ConsumerTask consumerTask, KafkaConsumer<String, Integer> consumer) {
         this.consumer = consumer;
@@ -45,8 +47,10 @@ public class ConsumerThread extends Thread {
                 ConsumerRecords<String, Integer> records = consumer.poll(Duration.ofMillis(1000));
                 for (ConsumerRecord<String, Integer> record : records) {
                     consumerTask.getConsumedCount().incrementAndGet();
-                    consumerTask.getReceiveQueue().add(record.partition() + "," + record.offset() + "," + record.key()
-                            + "," + record.value()  + "," + record.topic());
+                    // put() blocks when the queue is full instead of throwing like add(),
+                    // so a burst of redeliveries cannot silently drop rows from the csv
+                    consumerTask.getReceiveQueue().put(record.partition() + "," + record.offset() + ","
+                            + record.key() + "," + record.value() + "," + record.topic());
                 }
 //                if (consumerTask.getConsumedCount().get() >= consumerTask.getMsgTotalNum()) {
 //                    Map<TopicPartition, Long> partitionLag = getPartitionLag(consumer, consumer.assignment());
@@ -62,6 +66,10 @@ public class ConsumerThread extends Thread {
 //                        running = false;
 //                    }
 //                }
+            } catch (WakeupException e) {
+                // wakeup() is the supported way to stop the poll loop from another thread
+                log.info("consumer woken up, exiting poll loop");
+                break;
             } catch (Exception e) {
                 log.error("consumer poll error,", e);
             }
