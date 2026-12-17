@@ -79,6 +79,22 @@ for role in broker bookie zookeeper; do
             -o name 2>/dev/null)
 done
 
+# 2c. thread dumps from broker pods: the definitive evidence for lock-wedge class
+#     failures (a thread holding the transaction metadata/state lock forever shows
+#     up here even when every log line is silent)
+for role in broker bookie zookeeper; do
+  while IFS= read -r pod; do
+    [ -z "$pod" ] && continue
+    pod_name=${pod#pod/}
+    echo "  jstack: $pod_name"
+    kubectl -n "$NAMESPACE" exec "$pod_name" -- sh -c \
+      "jcmd 1 Thread.print 2>/dev/null || \$JAVA_HOME/bin/jcmd 1 Thread.print 2>/dev/null || true" \
+      > "$CURRENT_DIR/artifacts/pulsar/${pod_name}-jstack.txt" 2>&1 || true
+  done < <(kubectl -n "$NAMESPACE" get pods \
+            -l "cluster=pulsar-asp,component=${role},!job-name" \
+            -o name 2>/dev/null)
+done
+
 # 3. Optional heap dumps from broker pods (kop-test / per-hour)
 if [ "$WITH_HEAP" == "true" ]; then
   while IFS= read -r pod; do
