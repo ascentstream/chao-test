@@ -58,6 +58,27 @@ for role in broker bookie zookeeper; do
             -o name 2>/dev/null)
 done
 
+# 2b. file-appender logs from inside the pods: `kubectl logs` reads the kubelet
+# stdout segment which kubelet rotates at ~10MB, so high-volume runs (DEBUG on)
+# lose everything before the last rotation. The log4j2 files under /pulsar/logs
+# keep the full window including rotated segments.
+for role in broker bookie zookeeper; do
+  while IFS= read -r pod; do
+    [ -z "$pod" ] && continue
+    pod_name=${pod#pod/}
+    log_dir="$CURRENT_DIR/artifacts/pulsar/${pod_name}-files"
+    mkdir -p "$log_dir"
+    echo "  file logs: $pod_name"
+    for f in $(kubectl -n "$NAMESPACE" exec "$pod_name" -- \
+        sh -c 'ls /pulsar/logs/*.log* 2>/dev/null' 2>/dev/null); do
+      kubectl -n "$NAMESPACE" exec "$pod_name" -- cat "$f" \
+          > "$log_dir/$(basename "$f")" 2>/dev/null || true
+    done
+  done < <(kubectl -n "$NAMESPACE" get pods \
+            -l "cluster=pulsar-asp,component=${role},!job-name" \
+            -o name 2>/dev/null)
+done
+
 # 3. Optional heap dumps from broker pods (kop-test / per-hour)
 if [ "$WITH_HEAP" == "true" ]; then
   while IFS= read -r pod; do
