@@ -207,6 +207,10 @@ jobs:
       TOPIC_PARTITION: 10
       MAX_WAITING_TIME: 600
       MAIN_CLASS: com.ascentsream.tests.kop.ExactlyOnceMessaging
+      # per-matrix-entry JVM system properties for discriminating experiments
+      # (job-level env supports the matrix context; composite-action steps do
+      # not inherit caller-step env)
+      EXTRA_JVM_OPTS: ${{ matrix.test.extra-opts || '' }}
 
     strategy:
       # other jobs should run even if one test fails
@@ -252,6 +256,15 @@ jobs:
           {
             name: "eo-chaos-bookie",
             chaos-mesh-config: "deploy/chaos-mesh/chaos-mesh-bookie-chaos.yaml"
+          },
+          {
+            # discriminating experiment for the 20261218-1017 data-loss case:
+            # identical chaos ladder with infinite retention — if the 2-record
+            # loss disappears, the 1-minute retention (trim) is a necessary
+            # factor; if it persists, the loss is retention-independent
+            name: "eo-chaos-bookie-noret",
+            chaos-mesh-config: "deploy/chaos-mesh/chaos-mesh-bookie-chaos.yaml",
+            extra-opts: "-DCHAO_RETENTION_MINUTES=-1"
           },
         ]
 
