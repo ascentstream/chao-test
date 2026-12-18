@@ -103,7 +103,14 @@ public class ExactlyOnceMessaging {
             boolean retentionSet = false;
             for (int attempt = 1; attempt <= 3 && !retentionSet; attempt++) {
                 try {
-                    pulsarAdmin.topicPolicies().setRetention(topic, new RetentionPolicies(-1, -1));
+                    // short time retention: consumed data becomes deletable after
+                    // CHAO_RETENTION_MINUTES (default 1), feeding ledger deletion ->
+                    // dead entry-log entries -> compaction. Safe for verification:
+                    // Pulsar trims only past the subscription cursor, and the CSV
+                    // check reads client files, not the topic. Set -1 to disable.
+                    int retentionMinutes = Integer.getInteger("CHAO_RETENTION_MINUTES", 1);
+                    pulsarAdmin.topicPolicies().setRetention(topic,
+                            new RetentionPolicies(retentionMinutes, -1));
                     retentionSet = true;
                 } catch (Exception e) {
                     log.warn("set retention for topic {} attempt {}/3 failed: {}",

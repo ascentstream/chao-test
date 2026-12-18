@@ -130,10 +130,11 @@ images:
         tag: ""
   bookie:
     repository: ascentstream/as-platform
-    # bookie-only override carrying the locally built bookkeeper-server jar from
-    # asp/bookkeeper commit 50d3888 (index-driven entry log compaction); brokers
-    # keep the default tag so broker-side changes stay isolated
-    tag: "chao-test-bkidx"
+    # the bookkeeper-server jar from asp/bookkeeper commit 50d3888 (index-driven
+    # entry log compaction) is baked into the base chao-test-latest image itself;
+    # bookies use whatever tag CI passes via AS_PLATFORM_IMAGE_TAG like every
+    # other component - no per-component override
+    tag: ""
     pullPolicy: IfNotPresent
   presto:
     repository: ascentstream/as-platform
@@ -979,6 +980,10 @@ bookkeeper:
     # gcWaitTime is lowered together - a faster GC poll is exactly what this
     # compaction test profile wants anyway.
     gcWaitTime: "10000"
+    # roll entry logs at 512KB (default 2GB never rolls inside a test run) so the
+    # compaction candidate pool is non-empty; with fast ledger deletion this feeds
+    # the index-driven compaction path (commit 50d3888) several rounds per run
+    entryLogSizeLimit: "524288"
     minorCompactionInterval: "30"
     majorCompactionInterval: "120"
     minorCompactionThreshold: "0.2"
@@ -1340,6 +1345,12 @@ broker:
     managedLedgerDefaultEnsembleSize: "3"
     managedLedgerDefaultWriteQuorum: "3"
     managedLedgerDefaultAckQuorum: "2"
+    # compaction test profile: roll managed ledgers fast (defaults 50000 entries /
+    # 10 min minimum) so ledgers become non-active and deletable within the
+    # ~10-minute window - dead entries for entry-log compaction come only from
+    # deleted (trimmed) ledgers
+    managedLedgerMinLedgerRolloverTimeMinutes: "1"
+    managedLedgerMaxEntriesPerLedger: "500"
     PULSAR_PREFIX_systemTopicEnabled: "true"
     PULSAR_PREFIX_topicLevelPoliciesEnabled: "true"
     PULSAR_PREFIX_messageTraceFilter: ".*"
