@@ -98,6 +98,19 @@ function install()
     # reconciliation generates the conf with gcWaitTime=10000.
     kubectl patch bookkeeper ${ASP_RELEASE_NAME}-asp-bookie -n ${ASP_NAMESPACE} \
         --type merge -p '{"spec":{"config":{"gcWaitTime":10000}}}' || true
+    # The chart pins enable-config-prefix=false on the BookKeeper CR, so configData
+    # custom keys reach the pod as UNPREFIXED env vars, which apply-config-from-env.py
+    # only applies as update-if-exists - keys absent from the stock conf (fork keys
+    # like compactionUseLocationIndex, entryLogSizeLimit) are silently dropped.
+    # Flipping the annotation switches custom keys to the PULSAR_PREFIX_ add-or-update
+    # path; strictly additive for keys that already worked via the update path.
+    kubectl annotate bookkeeper ${ASP_RELEASE_NAME}-asp-bookie -n ${ASP_NAMESPACE} \
+        platform.ascentstream.com/enable-config-prefix=true --overwrite || true
+    # same pinned-false annotation on the Broker CR: managedLedger* keys in
+    # broker.configData happen to exist in the stock broker.conf (update path
+    # works), but future new keys need the prefixed add-or-update path too
+    kubectl annotate broker ${ASP_RELEASE_NAME}-asp -n ${ASP_NAMESPACE} \
+        platform.ascentstream.com/enable-config-prefix=true --overwrite || true
     kubectl get pod  -n ${ASP_NAMESPACE}
     echo "installed as-plartform"
 
