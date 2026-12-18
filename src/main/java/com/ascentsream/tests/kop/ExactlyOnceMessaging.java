@@ -71,7 +71,7 @@ public class ExactlyOnceMessaging {
 
         String[] topics = DataUtil.parseTopics(topicStr);
         Map<String, List<String>> producerMessages = new HashMap<>();
-        AdminClient kafkaAdmin = KafkaClientUtils.createKafkaAdmin(bootstrapServers);
+        AdminClient kafkaAdmin = KafkaClientUtils.createKafkaAdmin(bootstrapServers); // non-final: recreated on admin-thread death
         // unbounded on purpose: under pathological redelivery a bounded queue would block
         // the consumer thread inside put(), wakeup() cannot interrupt that, and rows put
         // after the final drain would be lost from the csv
@@ -202,6 +202,12 @@ public class ExactlyOnceMessaging {
         // the wait budget covers the run itself, not the topic setup above
         long runStartTime = System.currentTimeMillis();
         ConsumerGroupsCli consumerGroupsCli = new ConsumerGroupsCli(kafkaAdmin);
+        // KafkaAdminClient is a SINGLE-background-thread design with no watchdog:
+        // under chaos the thread can die silently (observed: last log "Requesting
+        // metadata", then zero activity for 6+ min while every call timed out with
+        // a misleading "waiting for a node assignment"). Recreate the client after
+        // consecutive failures - a fresh thread is the only self-heal there is.
+        int lagFailureStreak = 0;
         while (true) {
             long waitingTime = (System.currentTimeMillis() - runStartTime);
             if (waitingTime > maxWaitingTime * 1000) {
@@ -209,12 +215,24 @@ public class ExactlyOnceMessaging {
                 break;
             }
             log.info("group[{}] received msg count {} ", group, consumedCount.get());
+            // count-based early exit: the delivery counts are the ground truth for
+            // completion; lag is best-effort diagnostics and must not hold the
+            // verdict hostage to a wedged admin client
+            boolean producerFinishedWithSkips =
+                    producerTask.isDone() && producerTask.getSendFailedCount().get() > 0;
+            if (producerTask.isDone()
+                    && consumedCount.get() >= msgTotalNum - producerTask.getSendFailedCount().get()) {
+                log.info("count-complete exit: producer done, received {} >= {} (skips {}); "
+                        + "lag reporting degraded to diagnostics",
+                        consumedCount.get(), msgTotalNum - producerTask.getSendFailedCount().get(),
+                        producerTask.getSendFailedCount().get());
+                break;
+            }
             try {
                 AtomicLong lagCount = new AtomicLong();
                 AtomicLong unknownLagCount = new AtomicLong();
                 KafkaClientUtils.printGroupLag(consumerGroupsCli, group, lagCount, null, null, unknownLagCount);
-                boolean producerFinishedWithSkips =
-                        producerTask.isDone() && producerTask.getSendFailedCount().get() > 0;
+                lagFailureStreak = 0;
                 if (producerTask.isDone() && lagCount.get() == 0L && unknownLagCount.get() == 0L
                         && (consumedCount.get() >= msgTotalNum || producerFinishedWithSkips)) {
                     if (producerFinishedWithSkips && consumedCount.get() < msgTotalNum) {
@@ -224,7 +242,20 @@ public class ExactlyOnceMessaging {
                     break;
                 }
             } catch (Exception e) {
-                log.error("printGroupLag error, ", e);
+                lagFailureStreak++;
+                log.error("printGroupLag error (streak {}), ", lagFailureStreak, e);
+                if (lagFailureStreak >= 5) {
+                    log.warn("admin client unresponsive {} times - likely a dead single thread; "
+                            + "recreating the admin client", lagFailureStreak);
+                    try {
+                        kafkaAdmin.close(Duration.ofMillis(3000));
+                    } catch (Exception closeErr) {
+                        log.warn("closing the wedged admin client failed (ignored): {}", closeErr.getMessage());
+                    }
+                    kafkaAdmin = KafkaClientUtils.createKafkaAdmin(bootstrapServers);
+                    consumerGroupsCli = new ConsumerGroupsCli(kafkaAdmin);
+                    lagFailureStreak = 0;
+                }
             }
             Thread.sleep(3000);
         }
