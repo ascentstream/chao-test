@@ -263,7 +263,7 @@ jobs:
             # only the infinite-retention variant is a valid EOS scenario.
             name: "eo-chaos-bookie-noret",
             chaos-mesh-config: "deploy/chaos-mesh/chaos-mesh-bookie-chaos.yaml",
-            extra-opts: "-DCHAO_RETENTION_MINUTES=-1"
+            extra-opts: "-DCHAO_RETENTION_MINUTES=-1 -DCHAO_COMPACTION_FODDER=true"
           },
         ]
 

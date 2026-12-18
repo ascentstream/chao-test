@@ -62,7 +62,7 @@ if [ "${ARTIFACT_MODE:-full}" == "slim" ]; then
         2>/dev/null || echo "(env unavailable)"
       echo "== last compaction activity lines ($pod_name) =="
       kubectl -n "$NAMESPACE" exec "$pod_name" -- sh -c \
-        'grep -hiE "compact" /pulsar/logs/*.log* 2>/dev/null | tail -50' \
+        'grep -hiE "compact" /pulsar/logs/*.log* 2>/dev/null | tail -50; kubectl -n pulsar-cluster logs '$pod_name' --tail=300 2>/dev/null | grep -iE "compact" | tail -50' \
         2>/dev/null || echo "(no compaction lines / logs unavailable)"
     } > "$out" 2>&1 || true
   done < <(kubectl -n "$NAMESPACE" get pods \

@@ -33,6 +33,7 @@ import java.util.Arrays;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import org.apache.kafka.clients.admin.AdminClient;
@@ -139,6 +140,61 @@ public class ExactlyOnceMessaging {
         ProducerTransactionTask producerTask = new ProducerTransactionTask(bootstrapServers,
                 "id-" + System.currentTimeMillis(), topics, producerMessages, producerOffsetFile,
                 sendCount, sendQueue);
+        // compaction fodder (optional, enabled via -DCHAO_COMPACTION_FODDER=true on the
+        // bookie scenario): a dedicated topic that ONLY writes - with a 1-minute
+        // per-topic retention its ledgers get trimmed after a minute, feeding dead
+        // entries into the shared 64KB entry logs interleaved with the EOS topics'
+        // live data. That gives minor compaction partially-dead logs to relocate -
+        // the only way the index-driven compaction path (asp/bookkeeper 50d3888)
+        // ever executes. The EOS topics keep infinite retention: untouched.
+        AtomicBoolean fodderRunning = new AtomicBoolean(false);
+        Thread fodderThread = null;
+        org.apache.kafka.clients.producer.KafkaProducer<String, Integer> fodderProducer = null;
+        if (Boolean.parseBoolean(System.getProperty("CHAO_COMPACTION_FODDER", "false"))) {
+            final String fodderTopic = "compaction-fodder";
+            try {
+                try {
+                    pulsarAdmin.topics().createPartitionedTopic(fodderTopic, 4);
+                } catch (Exception alreadyExists) {
+                    log.info("fodder topic {} already exists", fodderTopic);
+                }
+                pulsarAdmin.topicPolicies().setRetention(fodderTopic, new RetentionPolicies(1, -1));
+                fodderProducer = KafkaClientUtils.getKafkaProducer(bootstrapServers);
+                final org.apache.kafka.clients.producer.KafkaProducer<String, Integer> fp = fodderProducer;
+                fodderRunning.set(true);
+                final AtomicBoolean runningRef = fodderRunning;
+                fodderThread = new Thread(() -> {
+                    int v = 0;
+                    int sent = 0;
+                    while (runningRef.get()) {
+                        try {
+                            // 4 rotating keys -> spread over 4 partitions; ~50 small
+                            // records/s interleaves fodder entries across the shared
+                            // entry logs rolled at 64KB
+                            fp.send(new org.apache.kafka.clients.producer.ProducerRecord<>(
+                                    fodderTopic, "fodder-" + (v % 4), v++));
+                            sent++;
+                        } catch (Throwable ignore) {
+                            // fire-and-forget: chaos may break the producer briefly,
+                            // fodder completeness is irrelevant by design
+                        }
+                        try {
+                            Thread.sleep(20);
+                        } catch (InterruptedException e) {
+                            Thread.currentThread().interrupt();
+                            break;
+                        }
+                    }
+                    log.info("compaction fodder writer stopped after {} records", sent);
+                }, "compaction-fodder-writer");
+                fodderThread.setDaemon(true);
+                fodderThread.start();
+                log.info("compaction fodder enabled: topic={} retention=1min", fodderTopic);
+            } catch (Exception e) {
+                log.warn("compaction fodder setup failed (non-fatal): {}", e.getMessage());
+                fodderRunning.set(false);
+            }
+        }
         Thread.sleep(5000);
         producerTask.start();
         consumerTask.start();
@@ -216,6 +272,18 @@ public class ExactlyOnceMessaging {
         } catch (Exception e) {
             log.error("results analysis error", e);
             checkSuc = false;
+        }
+        // stop the compaction fodder writer before cleanup
+        if (fodderThread != null) {
+            fodderRunning.set(false);
+            try {
+                fodderThread.join(5000);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+            if (fodderProducer != null) {
+                fodderProducer.close(Duration.ofMillis(3000));
+            }
         }
         try {
             for (String topic : topics) {
