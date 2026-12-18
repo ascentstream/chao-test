@@ -89,7 +89,16 @@ function install()
         --set global.aspImageTag=${PLATFORM_IMAGE_TAG} \
         --create-namespace -n ${ASP_NAMESPACE} \
         --values ${RUNNING_DIR}/chart/asp-values.yaml
-    kubectl get pod  -n ${ASP_NAMESPACE} 
+    # compaction test profile: gcWaitTime must go through the FIRST-CLASS CR field.
+    # The operator renders spec.config.* after config.custom, so the custom entry
+    # from bookkeeper.configData is overridden by the operator default (900000),
+    # and ServerConfiguration.validate() then rejects the shortened
+    # minorCompactionInterval (30*1000 < 900000) -> bookies CrashLoopBackOff
+    # (red runs cc360b3 / b45ad19). Patch right after install so the operator's
+    # reconciliation generates the conf with gcWaitTime=10000.
+    kubectl patch bookkeeper ${ASP_RELEASE_NAME}-asp-bookie -n ${ASP_NAMESPACE} \
+        --type merge -p '{"spec":{"config":{"gcWaitTime":10000}}}' || true
+    kubectl get pod  -n ${ASP_NAMESPACE}
     echo "installed as-plartform"
 
     check_pod_status "pulsar-asp-proxy-0"
