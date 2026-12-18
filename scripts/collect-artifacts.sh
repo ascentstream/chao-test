@@ -69,6 +69,10 @@ if [ "${ARTIFACT_MODE:-full}" == "slim" ]; then
       # no kubectl binary; a kubectl-inside-exec is silently swallowed)
       kubectl -n "$NAMESPACE" logs "$pod_name" --tail=5000 2>/dev/null \
         | grep -iE "compact" | tail -50
+      echo "== compaction activity (PREVIOUS container - the chaos-killed one holds \
+the fodder-death window) ($pod_name) =="
+      kubectl -n "$NAMESPACE" logs "$pod_name" --previous --tail=8000 2>/dev/null \
+        | grep -iE "compact" | tail -80
     } > "$out" 2>&1 || true
   done < <(kubectl -n "$NAMESPACE" get pods \
             -l "cluster=pulsar-asp,component=bookie,!job-name" -o name 2>/dev/null)

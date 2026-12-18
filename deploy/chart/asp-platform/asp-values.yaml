@@ -986,8 +986,8 @@ bookkeeper:
     entryLogSizeLimit: "65536"
     minorCompactionInterval: "30"
     majorCompactionInterval: "120"
-    minorCompactionThreshold: "0.2"
-    majorCompactionThreshold: "0.5"
+    minorCompactionThreshold: "0.8"
+    majorCompactionThreshold: "0.9"
     compactionRateByEntries: "10000"
     compactionRateByBytes: "100000000"
   operator:
