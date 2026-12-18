@@ -61,9 +61,14 @@ if [ "${ARTIFACT_MODE:-full}" == "slim" ]; then
         'env | grep -iE "PULSAR_PREFIX.*(compact|gcwait|entrylogsizelimit)" | sort' \
         2>/dev/null || echo "(env unavailable)"
       echo "== last compaction activity lines ($pod_name) =="
+      # pod-side: bookie file logs (usually empty - bookies log to stdout)
       kubectl -n "$NAMESPACE" exec "$pod_name" -- sh -c \
-        'grep -hiE "compact" /pulsar/logs/*.log* 2>/dev/null | tail -50; kubectl -n pulsar-cluster logs '$pod_name' --tail=5000 2>/dev/null | grep -iE "compact" | tail -50' \
-        2>/dev/null || echo "(no compaction lines / logs unavailable)"
+        'grep -hiE "compact" /pulsar/logs/*.log* 2>/dev/null | tail -50' \
+        2>/dev/null
+      # runner-side: bookie stdout via kubelet (NOT inside the exec - the pod has
+      # no kubectl binary; a kubectl-inside-exec is silently swallowed)
+      kubectl -n "$NAMESPACE" logs "$pod_name" --tail=5000 2>/dev/null \
+        | grep -iE "compact" | tail -50
     } > "$out" 2>&1 || true
   done < <(kubectl -n "$NAMESPACE" get pods \
             -l "cluster=pulsar-asp,component=bookie,!job-name" -o name 2>/dev/null)
