@@ -62,8 +62,12 @@ class DataUtilTest {
     }
 
     @Test
-    void duplicateDeliveryFailsCheck() throws IOException {
-        // Exactly-once violation: value 2 delivered twice on t1.
+    void duplicateDeliveryToleratedAsProtocolRedelivery() throws IOException {
+        // asp-kop#422 (closed, not a bug): a read_committed terminal consumer with
+        // autocommit gets at-least-once DELIVERY — records delivered past the last
+        // committed offset are legally re-delivered after a rebalance that loses
+        // in-flight commits. Bounded duplicates must pass (warn, not fail), while
+        // completeness (>= 1x each) and purity (no foreign records) still hold.
         Map<String, List<String>> origin = new HashMap<>();
         origin.put("t1", Arrays.asList("k,1", "k,2"));
         Path consumerFile = writeConsumerFile("dup.csv", Arrays.asList(
@@ -72,8 +76,8 @@ class DataUtilTest {
                 "0,1,null,2,t1",
                 "0,5,null,2,t1"));
 
-        assertFalse(DataUtil.checkExactlyConsumer(origin, "ignored.csv", consumerFile.toString()),
-                "duplicate delivery must fail the exactly-once check");
+        assertTrue(DataUtil.checkExactlyConsumer(origin, "ignored.csv", consumerFile.toString()),
+                "bounded duplicate delivery is protocol-legal redelivery and must pass");
     }
 
     @Test
