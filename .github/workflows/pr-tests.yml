@@ -254,14 +254,13 @@ jobs:
             chaos-mesh-config: "deploy/chaos-mesh/chaos-mesh-mix-chaos.yaml"
           },
           {
-            name: "eo-chaos-bookie",
-            chaos-mesh-config: "deploy/chaos-mesh/chaos-mesh-bookie-chaos.yaml"
-          },
-          {
-            # discriminating experiment for the 20261218-1017 data-loss case:
-            # identical chaos ladder with infinite retention — if the 2-record
-            # loss disappears, the 1-minute retention (trim) is a necessary
-            # factor; if it persists, the loss is retention-independent
+            # bookie-kill ladder with INFINITE retention: KoP data topics carry no
+            # Pulsar subscriptions (group state lives in __consumer_offsets, fetch
+            # reads via non-durable cursors), so nothing but retention gates trim -
+            # a finite retention deletes data under any blocked consumer (Kafka
+            # parity: slow consumers past retention lose data). The retention=1min
+            # variant lost data 3/3 by that mechanism (archives 1017/1143/1154);
+            # only the infinite-retention variant is a valid EOS scenario.
             name: "eo-chaos-bookie-noret",
             chaos-mesh-config: "deploy/chaos-mesh/chaos-mesh-bookie-chaos.yaml",
             extra-opts: "-DCHAO_RETENTION_MINUTES=-1"
