@@ -76,6 +76,10 @@ the fodder-death window) ($pod_name) =="
     } > "$out" 2>&1 || true
   done < <(kubectl -n "$NAMESPACE" get pods \
             -l "cluster=pulsar-asp,component=bookie,!job-name" -o name 2>/dev/null)
+  # runner-side streamed bookie stdout (survives pod-kill; run-chao-test.sh loop)
+  if [ -d "$CURRENT_DIR/bookie-stdout" ]; then
+    cp -R "$CURRENT_DIR/bookie-stdout" "$CURRENT_DIR/artifacts/pulsar/" 2>/dev/null || true
+  fi
   # the first link of the delivery chain: the operator-generated conf ConfigMap
   # (custom keys enter here before envFrom delivers them to the pod)
   {
