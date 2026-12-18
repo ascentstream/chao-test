@@ -187,9 +187,24 @@ public class ExactlyOnceMessaging {
             log.info("number of successful consumption : {}", DataUtil.getTotalLines(consumerMsgFile));
             checkProduceSuc = DataUtil.checkSendOffsetIncrement(producerOffsetFile);
             log.info("check whether the sent offset is increasing : {}", checkProduceSuc);
+            // telemetry (never gates the verdict): bounded redelivery is protocol-legal
+            // after a rebalance that loses in-flight commits, but every occurrence
+            // must be visible so trends across runs can be watched
+            DataUtil.writeRedeliveryReport(consumerMsgFile);
+            // recovery budget: a run that only completes near the test budget is a
+            // recovery failure even if the counts finally match (variant-4 class:
+            // wedge until budget, observed 8-9 min single stalls). Default sits above
+            // the worst LEGITIMATE concatenated chaos window (~3x90s + gaps) and below
+            // the observed wedge duration. Env-tunable.
+            long budgetMs = Long.getLong("CHAO_RECOVERY_BUDGET_MS", 360_000L);
+            long maxStallMs = producerTask.getMaxStallMs();
+            boolean recoveryOk = maxStallMs <= budgetMs;
+            log.info("recovery-report: max send-progress stall {} ms, budget {} ms : {}",
+                    maxStallMs, budgetMs, recoveryOk);
             // producer-side check gates the verdict too: non-incrementing offsets are
             // an exactly-once violation even if the consumer-side multiset matches
             checkSuc = checkProduceSuc
+                    && recoveryOk
                     && DataUtil.checkExactlyConsumer(producerMessages, producerOffsetFile, consumerMsgFile);
         } catch (Exception e) {
             log.error("results analysis error", e);

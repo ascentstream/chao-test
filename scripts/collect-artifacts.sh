@@ -26,7 +26,7 @@ if [ -z "${REPO_PATH:-}" ]; then
   REPO_PATH="$(cd "$(dirname "$0")/.." && pwd)"
 fi
 
-echo "=== Collecting artifacts for test: $TEST_NAME (heap-dump: $WITH_HEAP) ==="
+echo "=== Collecting artifacts for test: $TEST_NAME (heap-dump: $WITH_HEAP, mode: ${ARTIFACT_MODE:-full}) ==="
 
 rm -rf artifacts
 mkdir -p artifacts/chao-test artifacts/pulsar
@@ -35,6 +35,16 @@ mkdir -p artifacts/chao-test artifacts/pulsar
 kubectl -n "$NAMESPACE" logs chao-test > "$CURRENT_DIR/artifacts/chao-test/chao-test.log" 2>&1 || true
 if [ -x "$REPO_PATH/scripts/cp-logs-from-kind.sh" ]; then
   "$REPO_PATH/scripts/cp-logs-from-kind.sh" "$CURRENT_DIR/artifacts/chao-test" || true
+fi
+
+# SLIM MODE (green runs): the section above is all we keep — harness log with the
+# verdict/recovery/redelivery report lines plus the client CSVs (small). Skipping
+# the per-pod log/jstack sweeps keeps green-run artifacts at a few hundred KB while
+# still making every run reviewable; failures always get the full forensic bundle.
+if [ "${ARTIFACT_MODE:-full}" == "slim" ]; then
+  zip -r "artifacts-${TEST_NAME}.zip" artifacts/chao-test >/dev/null
+  echo "=== Built slim artifacts-${TEST_NAME}.zip ==="
+  exit 0
 fi
 
 # 2. Per-pod logs for broker / bookie / zookeeper via label selector

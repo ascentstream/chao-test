@@ -130,7 +130,10 @@ images:
         tag: ""
   bookie:
     repository: ascentstream/as-platform
-    tag: ""
+    # bookie-only override carrying the locally built bookkeeper-server jar from
+    # asp/bookkeeper commit 50d3888 (index-driven entry log compaction); brokers
+    # keep the default tag so broker-side changes stay isolated
+    tag: "chao-test-bkidx"
     pullPolicy: IfNotPresent
   presto:
     repository: ascentstream/as-platform
@@ -964,7 +967,18 @@ bookkeeper:
         -verbosegc
     extraOptions: []
     gcLoggingOptions: []
-  configData: {}
+  # compaction test profile (bookkeeper commit 50d3888): enable the new
+  # index-driven compaction path and make compaction actually run inside a
+  # ~10-minute test window (defaults are 300s/3600s intervals)
+  configData:
+    compactionUseLocationIndex: "true"
+    compactionLocationIndexMaxEntries: "1000000"
+    minorCompactionInterval: "30"
+    majorCompactionInterval: "120"
+    minorCompactionThreshold: "0.2"
+    majorCompactionThreshold: "0.5"
+    compactionRateByEntries: "10000"
+    compactionRateByBytes: "100000000"
   operator:
     adopt_existing: false
     updatePolicy: >

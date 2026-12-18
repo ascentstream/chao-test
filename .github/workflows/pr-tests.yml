@@ -120,13 +120,18 @@ jobs:
           chaos-mesh-config: ${{ matrix.test.chaos-mesh-config }}
           repo-path: ${{ env.REPO_PATH }}
 
+      # always collect: green runs upload the slim set (chao-test log + CSVs +
+      # redelivery report, a few hundred KB) so every run stays reviewable;
+      # failures upload the full forensic bundle as before
       - name: package reports
-        if: failure()
+        if: always()
+        env:
+          ARTIFACT_MODE: ${{ job.status == 'success' && 'slim' || 'full' }}
         run: ${{ env.REPO_PATH }}/scripts/collect-artifacts.sh "${{ matrix.test.name }}"
 
       - uses: actions/upload-artifact@v4
         name: upload reports
-        if: failure()
+        if: always()
         with:
           name: artifacts-${{ matrix.test.name }}
           path: artifacts-${{ matrix.test.name }}.zip
@@ -171,13 +176,18 @@ jobs:
           chaos-mesh-config: ${{ matrix.test.chaos-mesh-config }}
           repo-path: ${{ env.REPO_PATH }}
 
+      # always collect: green runs upload the slim set (chao-test log + CSVs +
+      # redelivery report, a few hundred KB) so every run stays reviewable;
+      # failures upload the full forensic bundle as before
       - name: package reports
-        if: failure()
+        if: always()
+        env:
+          ARTIFACT_MODE: ${{ job.status == 'success' && 'slim' || 'full' }}
         run: ${{ env.REPO_PATH }}/scripts/collect-artifacts.sh "${{ matrix.test.name }}"
 
       - uses: actions/upload-artifact@v4
         name: upload reports
-        if: failure()
+        if: always()
         with:
           name: artifacts-${{ matrix.test.name }}
           path: artifacts-${{ matrix.test.name }}.zip
@@ -239,6 +249,10 @@ jobs:
             name: "eo-chaos-mix",
             chaos-mesh-config: "deploy/chaos-mesh/chaos-mesh-mix-chaos.yaml"
           },
+          {
+            name: "eo-chaos-bookie",
+            chaos-mesh-config: "deploy/chaos-mesh/chaos-mesh-bookie-chaos.yaml"
+          },
         ]
 
     steps:
@@ -256,13 +270,18 @@ jobs:
           chaos-mesh-config: ${{ matrix.test.chaos-mesh-config }}
           repo-path: ${{ env.REPO_PATH }}
 
+      # always collect: green runs upload the slim set (chao-test log + CSVs +
+      # redelivery report, a few hundred KB) so every run stays reviewable;
+      # failures upload the full forensic bundle as before
       - name: package reports
-        if: failure()
+        if: always()
+        env:
+          ARTIFACT_MODE: ${{ job.status == 'success' && 'slim' || 'full' }}
         run: ${{ env.REPO_PATH }}/scripts/collect-artifacts.sh "${{ matrix.test.name }}"
 
       - uses: actions/upload-artifact@v4
         name: upload reports
-        if: failure()
+        if: always()
         with:
           name: artifacts-${{ matrix.test.name }}
           path: artifacts-${{ matrix.test.name }}.zip

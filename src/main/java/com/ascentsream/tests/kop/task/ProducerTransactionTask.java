@@ -41,6 +41,10 @@ public class ProducerTransactionTask {
     private final CountDownLatch resultFileReady = new CountDownLatch(1);
     private volatile boolean isDone = false;
     private volatile Thread sendWorker;
+    // recovery observability: the longest window in which send progress was fully
+    // stalled while the worker was still alive (a wedge that eventually self-heals
+    // still shows up here; variant-4 class failures stall until the test budget)
+    private volatile long maxStallMs = 0L;
 
     public ProducerTransactionTask(String bootstrapServers, String transactionalId, String[] topics,
                                    Map<String, List<String>> producerMessages,
@@ -102,6 +106,16 @@ public class ProducerTransactionTask {
      */
     public boolean awaitResultFile(long timeoutMs) throws InterruptedException {
         return resultFileReady.await(timeoutMs, TimeUnit.MILLISECONDS);
+    }
+
+    /**
+     * Longest send-progress stall observed by the monitor while the worker was
+     * alive. Used by the verdict for the recovery-budget assertion: a wedge that
+     * only resolves near the test budget is a recovery failure even if the run
+     * eventually turns in complete counts.
+     */
+    public long getMaxStallMs() {
+        return maxStallMs;
     }
 
     private void sendAllBatches() {
@@ -207,11 +221,24 @@ public class ProducerTransactionTask {
     private void monitorSend() {
         int oneTopicSendNum = producerMessages.get(topics[0]).size();
         int sendAllNum = oneTopicSendNum * topics.length;
+        int lastProgress = sendCount.get() + sendFailedCount.get();
+        long lastProgressAt = System.currentTimeMillis();
         while ((sendCount.get() + sendFailedCount.get()) < sendAllNum && !isDone) {
             try {
                 log.info("sending msg : suc {}, failed {}, total {}.",
                         sendCount.get(), sendFailedCount.get(), sendAllNum);
                 Thread.sleep(3000);
+                int current = sendCount.get() + sendFailedCount.get();
+                if (current > lastProgress) {
+                    long stall = System.currentTimeMillis() - lastProgressAt;
+                    if (stall > 10_000) {
+                        log.warn("recovery-report: send progress resumed after {} ms stall "
+                                + "(suc {} -> {})", stall, lastProgress, current);
+                    }
+                    maxStallMs = Math.max(maxStallMs, stall);
+                    lastProgress = current;
+                    lastProgressAt = System.currentTimeMillis();
+                }
             } catch (InterruptedException e) {
                 // break, not re-interrupt-and-continue: sleeping with the flag set
                 // would throw immediately and turn this loop into a hot spin

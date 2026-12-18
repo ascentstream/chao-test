@@ -289,6 +289,65 @@ public class DataUtil {
     }
 
     /**
+     * Redelivery / fetch-position-regression telemetry over the consumer CSV.
+     *
+     * <p>Protocol-legal bounded redelivery after rebalance no longer fails the verdict
+     * (asp-kop#422 closed not-a-bug), but every occurrence must be visible: this report
+     * turns each run into a sentinel. Two signals, both derived from delivery order:
+     * <ul>
+     *   <li>duplicates: the same (topic, partition, offset) delivered more than once</li>
+     *   <li>regressions: a delivered offset lower than the partition's running maximum
+     *       (the client re-fetched an earlier position — how every redelivery starts)</li>
+     * </ul>
+     *
+     * <p>Writes {@code redelivery-report.txt} next to the CSV and logs one summary line
+     * with the "redelivery-report:" prefix (greppable across runs).
+     *
+     * @param consumerMsgFile the consumer CSV path
+     * @return int[2]: {duplicateEvents, regressionEvents}
+     */
+    public static int[] writeRedeliveryReport(String consumerMsgFile) {
+        Map<String, Integer> deliveries = new HashMap<>();
+        Map<String, Integer> runningMaxOffset = new HashMap<>();
+        List<String> reportLines = new ArrayList<>();
+        int duplicates = 0;
+        int regressions = 0;
+        try {
+            for (String str : readToListFromFile(consumerMsgFile, true)) {
+                String[] array = str.split(",");
+                if (array.length < 5) {
+                    continue;
+                }
+                String topic = array[4];
+                String key = topic + "-" + array[0];
+                int offset = Integer.parseInt(array[1]);
+                int count = deliveries.merge(topic + "-" + array[0] + "-" + array[1], 1, Integer::sum);
+                if (count == 2) {
+                    duplicates++;
+                    reportLines.add("DUPLICATE " + str);
+                }
+                int max = runningMaxOffset.getOrDefault(key, -1);
+                if (offset < max) {
+                    regressions++;
+                    reportLines.add("REGRESSION " + str + " (max seen " + max + ")");
+                }
+                runningMaxOffset.put(key, Math.max(max, offset));
+            }
+        } catch (IOException e) {
+            log.error("read consumer output file {} for redelivery report error", consumerMsgFile, e);
+            return new int[]{0, 0};
+        }
+        try {
+            Path report = Paths.get(consumerMsgFile).resolveSibling("redelivery-report.txt");
+            Files.write(report, reportLines);
+        } catch (IOException e) {
+            log.warn("write redelivery report error", e);
+        }
+        log.info("redelivery-report: duplicates={}, regressions={}", duplicates, regressions);
+        return new int[]{duplicates, regressions};
+    }
+
+    /**
      * check producer send offset increment .
      *
      * @param producerOffsetFile .

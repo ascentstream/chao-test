@@ -14,6 +14,7 @@
 package com.ascentsream.tests.kop.common;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -132,6 +133,40 @@ class DataUtilTest {
 
         assertFalse(DataUtil.checkExactlyConsumer(origin, "ignored.csv", missing.toString()),
                 "missing consumer output must fail the check");
+    }
+
+    // ---------- writeRedeliveryReport ----------
+
+    @Test
+    void redeliveryReportCountsDuplicatesAndRegressions() throws IOException {
+        // delivery order: 50, 51, 50(dup+regression), 52 -> 1 duplicate, 1 regression
+        Map<String, List<String>> unused = new HashMap<>();
+        Path consumerFile = writeConsumerFile("redeliver.csv", Arrays.asList(
+                CONSUMER_TITLE,
+                "0,50,null,1,t1",
+                "0,51,null,2,t1",
+                "0,50,null,1,t1",
+                "0,52,null,3,t1",
+                "1,7,null,4,t1"));
+        int[] result = DataUtil.writeRedeliveryReport(consumerFile.toString());
+
+        org.junit.jupiter.api.Assertions.assertArrayEquals(new int[]{1, 1}, result,
+                "one duplicate (t1-p0 offset 50) and one regression (50 after 51)");
+        Path report = consumerFile.resolveSibling("redelivery-report.txt");
+        assertTrue(java.nio.file.Files.exists(report), "report file must be written next to the CSV");
+        List<String> lines = java.nio.file.Files.readAllLines(report);
+        assertEquals(2, lines.size(), "one DUPLICATE line and one REGRESSION line");
+        assertTrue(lines.get(0).startsWith("DUPLICATE"));
+        assertTrue(lines.get(1).startsWith("REGRESSION"));
+    }
+
+    @Test
+    void redeliveryReportCleanRunIsZeroZero() throws IOException {
+        Path consumerFile = writeConsumerFile("clean.csv", Arrays.asList(
+                CONSUMER_TITLE,
+                "0,50,null,1,t1",
+                "0,51,null,2,t1"));
+        assertArrayEquals(new int[]{0, 0}, DataUtil.writeRedeliveryReport(consumerFile.toString()));
     }
 
     // ---------- parseTopics ----------
