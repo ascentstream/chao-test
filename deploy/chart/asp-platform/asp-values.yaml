@@ -973,6 +973,12 @@ bookkeeper:
   configData:
     compactionUseLocationIndex: "true"
     compactionLocationIndexMaxEntries: "1000000"
+    # ServerConfiguration.validate(): minor/majorCompactionInterval (seconds)*1000
+    # must be >= gcWaitTime (ms); the image default gcWaitTime=900000 rejected the
+    # shortened intervals at startup (bookies CrashLoopBackOff, all eo jobs red).
+    # gcWaitTime is lowered together - a faster GC poll is exactly what this
+    # compaction test profile wants anyway.
+    gcWaitTime: "10000"
     minorCompactionInterval: "30"
     majorCompactionInterval: "120"
     minorCompactionThreshold: "0.2"
