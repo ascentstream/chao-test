@@ -980,10 +980,10 @@ bookkeeper:
     # gcWaitTime is lowered together - a faster GC poll is exactly what this
     # compaction test profile wants anyway.
     gcWaitTime: "10000"
-    # roll entry logs at 512KB (default 2GB never rolls inside a test run) so the
-    # compaction candidate pool is non-empty; with fast ledger deletion this feeds
+    # roll entry logs at 64KB (default 2GB never rolls inside a test run; 512KB was
+    # still marginal for the ~500KB-per-bookie workload - 64KB yields ~8-10 rolls; the
     # the index-driven compaction path (commit 50d3888) several rounds per run
-    entryLogSizeLimit: "524288"
+    entryLogSizeLimit: "65536"
     minorCompactionInterval: "30"
     majorCompactionInterval: "120"
     minorCompactionThreshold: "0.2"

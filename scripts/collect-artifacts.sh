@@ -52,13 +52,13 @@ if [ "${ARTIFACT_MODE:-full}" == "slim" ]; then
     {
       echo "== effective compaction config ($pod_name) =="
       kubectl -n "$NAMESPACE" exec "$pod_name" -- sh -c \
-        'grep -iE "compaction|gcWaitTime" /pulsar/conf/bookkeeper.conf 2>/dev/null' \
+        'grep -iE "compaction|gcWaitTime|entryLogSizeLimit" /pulsar/conf/bookkeeper.conf 2>/dev/null' \
         2>/dev/null || echo "(conf unavailable)"
       echo "== pod env delivery (PULSAR_PREFIX_* compaction/gc keys) =="
       # closes the delivery-chain blind spot: if a key is in the ConfigMap but not
       # here, envFrom is the culprit; if here but not in the conf, the apply script
       kubectl -n "$NAMESPACE" exec "$pod_name" -- sh -c \
-        'env | grep -iE "PULSAR_PREFIX.*(compact|gcwait)" | sort' \
+        'env | grep -iE "PULSAR_PREFIX.*(compact|gcwait|entrylogsizelimit)" | sort' \
         2>/dev/null || echo "(env unavailable)"
       echo "== last compaction activity lines ($pod_name) =="
       kubectl -n "$NAMESPACE" exec "$pod_name" -- sh -c \
@@ -74,7 +74,7 @@ if [ "${ARTIFACT_MODE:-full}" == "slim" ]; then
     for cm in $(kubectl -n "$NAMESPACE" get cm -o name 2>/dev/null | grep -i bookie); do
       echo "--- $cm ---"
       kubectl -n "$NAMESPACE" get "$cm" -o yaml 2>/dev/null \
-        | grep -iE "compact|gcwait" | head -30
+        | grep -iE "compact|gcwait|entrylogsizelimit" | head -30
     done
   } > "$CURRENT_DIR/artifacts/pulsar/bookie-configmaps.txt" 2>&1 || true
   zip -r "artifacts-${TEST_NAME}.zip" artifacts/chao-test artifacts/pulsar >/dev/null
