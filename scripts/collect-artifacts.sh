@@ -41,8 +41,27 @@ fi
 # verdict/recovery/redelivery report lines plus the client CSVs (small). Skipping
 # the per-pod log/jstack sweeps keeps green-run artifacts at a few hundred KB while
 # still making every run reviewable; failures always get the full forensic bundle.
+# One exception: a bounded compaction evidence file from the bookies (effective
+# compaction config + last compaction activity lines) so green runs can still
+# prove the compaction test profile (bkidx jar, commit 50d3888) is engaged.
 if [ "${ARTIFACT_MODE:-full}" == "slim" ]; then
-  zip -r "artifacts-${TEST_NAME}.zip" artifacts/chao-test >/dev/null
+  while IFS= read -r pod; do
+    [ -z "$pod" ] && continue
+    pod_name=${pod#pod/}
+    out="$CURRENT_DIR/artifacts/pulsar/${pod_name}-compaction.txt"
+    {
+      echo "== effective compaction config ($pod_name) =="
+      kubectl -n "$NAMESPACE" exec "$pod_name" -- sh -c \
+        'grep -iE "compaction|gcWaitTime" /pulsar/conf/bookkeeper.conf 2>/dev/null' \
+        2>/dev/null || echo "(conf unavailable)"
+      echo "== last compaction activity lines ($pod_name) =="
+      kubectl -n "$NAMESPACE" exec "$pod_name" -- sh -c \
+        'grep -hiE "compact" /pulsar/logs/*.log* 2>/dev/null | tail -50' \
+        2>/dev/null || echo "(no compaction lines / logs unavailable)"
+    } > "$out" 2>&1 || true
+  done < <(kubectl -n "$NAMESPACE" get pods \
+            -l "cluster=pulsar-asp,component=bookie,!job-name" -o name 2>/dev/null)
+  zip -r "artifacts-${TEST_NAME}.zip" artifacts/chao-test artifacts/pulsar >/dev/null
   echo "=== Built slim artifacts-${TEST_NAME}.zip ==="
   exit 0
 fi
