@@ -223,11 +223,28 @@ public class DataUtil {
     public static boolean checkExactlyConsumer(Map<String, List<String>> producerMessages, String producerOffsetFile,
                                                String consumerMsgFile) {
 
-        // expected: topic -> value -> count, built from the origin data
+        // expected: topic -> value -> count, built from what the producer ACTUALLY SENT
+        // (the producer offset csv), not the origin data. (a) semantics: batches whose
+        // commit outcome was unknown are skipped by the producer (never sent) - that is
+        // the protocol-legal abort path (a timed-out commitTxn aborts upstream too),
+        // so EOS covers only committed data. Sent-but-not-consumed still fails.
         Map<String, Map<Integer, Long>> expected = new HashMap<>();
-        producerMessages.forEach((topic, messages) -> messages.forEach(str ->
-                expected.computeIfAbsent(topic, __ -> new HashMap<>())
-                        .merge(Integer.valueOf(str.split(",")[1]), 1L, Long::sum)));
+        try {
+            for (String str : readToListFromFile(producerOffsetFile, true)) {
+                String[] array = str.split(",");
+                if (array.length < 4) {
+                    continue;
+                }
+                expected.computeIfAbsent(array[3], __ -> new HashMap<>())
+                        .merge(Integer.parseInt(array[2]), 1L, Long::sum);
+            }
+        } catch (IOException e) {
+            log.error("read producer offset file {} error, falling back to origin data", producerOffsetFile, e);
+            producerMessages.forEach((topic, messages) -> messages.forEach(str ->
+                    expected.computeIfAbsent(topic, __ -> new HashMap<>())
+                            .merge(Integer.valueOf(str.split(",")[1]), 1L, Long::sum)));
+        }
+        int originTotal = producerMessages.values().stream().mapToInt(List::size).sum();
 
         // actual: topic -> value -> count, built from the consumer output csv
         Map<String, Map<Integer, Long>> actual = new HashMap<>();
@@ -249,7 +266,6 @@ public class DataUtil {
             return false;
         }
 
-        int originTotal = producerMessages.values().stream().mapToInt(List::size).sum();
         log.info("number of original data : {}", originTotal);
         log.info("number of received data : {}", receivedTotal);
 

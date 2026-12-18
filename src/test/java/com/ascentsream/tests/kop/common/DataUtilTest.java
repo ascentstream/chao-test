@@ -169,6 +169,43 @@ class DataUtilTest {
         assertArrayEquals(new int[]{0, 0}, DataUtil.writeRedeliveryReport(consumerFile.toString()));
     }
 
+    @Test
+    void skippedAmbiguousBatchNotCountedAsLost() throws IOException {
+        // (a) semantics: a batch whose commit outcome is unknown was skipped by the
+        // producer (never sent, protocol-legal abort path upstream); the verdict must
+        // compare the consumer against what was ACTUALLY SENT, not the origin data.
+        // origin has values 1,2; producer sent only 1; consumer received 1 -> pass
+        Map<String, List<String>> origin = new HashMap<>();
+        origin.put("t1", Arrays.asList("k,1", "k,2"));
+        Path producerFile = writeConsumerFile("sent.csv", Arrays.asList(
+                "partition,offset,value,topic",
+                "0,0,1,t1"));
+        Path consumerFile = writeConsumerFile("cons.csv", Arrays.asList(
+                CONSUMER_TITLE,
+                "0,0,null,1,t1"));
+
+        assertTrue(DataUtil.checkExactlyConsumer(origin, producerFile.toString(), consumerFile.toString()),
+                "a skipped (never-sent) batch must not count as lost: EOS only covers committed data");
+    }
+
+    @Test
+    void sentButMissingStillFailsUnderSkipTolerance() throws IOException {
+        // tolerance must not mask REAL loss: a record the producer DID send and the
+        // consumer never received still fails the verdict
+        Map<String, List<String>> origin = new HashMap<>();
+        origin.put("t1", Arrays.asList("k,1", "k,2"));
+        Path producerFile = writeConsumerFile("sent2.csv", Arrays.asList(
+                "partition,offset,value,topic",
+                "0,0,1,t1",
+                "0,1,2,t1"));
+        Path consumerFile = writeConsumerFile("cons2.csv", Arrays.asList(
+                CONSUMER_TITLE,
+                "0,0,null,1,t1"));
+
+        assertFalse(DataUtil.checkExactlyConsumer(origin, producerFile.toString(), consumerFile.toString()),
+                "sent-but-not-consumed remains a verdict failure");
+    }
+
     // ---------- parseTopics ----------
 
     @Test
