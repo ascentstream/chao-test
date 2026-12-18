@@ -980,6 +980,16 @@ bookkeeper:
     # gcWaitTime is lowered together - a faster GC poll is exactly what this
     # compaction test profile wants anyway.
     gcWaitTime: "10000"
+    # the operator hardcodes useTransactionalCompaction=true (bookie_config.go
+    # pointer.Bool(true)), which routes ALL compaction through
+    # TransactionalEntryLogCompactor - a separate class that never consults
+    # compactionUseLocationIndex. Setting false here switches to
+    # EntryLogCompactor (the upstream BK default) where the index-driven
+    # compaction path (asp/bookkeeper 50d3888) lives. Both paths are
+    # crash-safe (no data loss either way); the transactional variant is
+    # merely more elegant at crash RECOVERY via its .compacting/.compacted
+    # file lifecycle.
+    useTransactionalCompaction: "false"
     # roll entry logs at 64KB (default 2GB never rolls inside a test run; 512KB was
     # still marginal for the ~500KB-per-bookie workload - 64KB yields ~8-10 rolls; the
     # the index-driven compaction path (commit 50d3888) several rounds per run
