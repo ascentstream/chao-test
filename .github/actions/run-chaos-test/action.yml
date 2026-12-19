@@ -23,6 +23,25 @@ runs:
       run: docker load --input /tmp/chao-test.tar
       shell: bash
 
+    - name: Pre-pull kind node image (Docker Hub flake guard)
+      # overnight loop 2026-12-18: one cycle died creating the kind cluster with
+      # "failed to pull kindest/node ... i/o timeout" — a Docker Hub connectivity
+      # flake. Pulling here with bounded retries means kind-action finds the image
+      # locally and never hits the flake; if every attempt fails we still exit 0
+      # and let kind-action surface its own error.
+      run: |
+        IMG="kindest/node:v1.25.3@sha256:f52781bc0d7a19fb6c405c2af83abfeb311f130707a0e219175677e366cc45d1"
+        if docker image inspect "$IMG" >/dev/null 2>&1; then
+          echo "image already present locally"; exit 0
+        fi
+        for i in 1 2 3 4 5; do
+          echo "pull attempt $i"
+          if docker pull "$IMG"; then exit 0; fi
+          sleep $((i * 15))
+        done
+        echo "pre-pull failed after 5 attempts; letting kind-action try"
+      shell: bash
+
     - name: Create kind cluster
       uses: helm/kind-action@v1.5.0
       with:
@@ -35,7 +54,8 @@ runs:
 
     - name: Deploy chaos-mesh
       run: |
-        curl -sSL https://mirrors.chaos-mesh.org/v2.7.0/install.sh | \
+        curl -sSL --retry 3 --retry-delay 10 --connect-timeout 15 \
+          https://mirrors.chaos-mesh.org/v2.7.0/install.sh | \
           bash -s -- --local kind --kind-version v0.17.0 --name kind --k8s-version 1.25.3
         kubectl get pod -n chaos-mesh
       shell: bash

@@ -19,6 +19,14 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
+      - name: Warm up github.com connectivity
+        run: |
+          for i in 1 2 3 4 5; do
+            curl -sSf -o /dev/null --connect-timeout 10 https://github.com && exit 0
+            echo "github.com unreachable (attempt $i), retrying in 15s"; sleep 15
+          done
+          echo "still unreachable after 5 attempts; proceeding to checkout anyway"
+
       - name: Checkout chao-test codebase
         uses: actions/checkout@v4
       - uses: actions/setup-java@v4
@@ -106,6 +114,14 @@ jobs:
         ]
 
     steps:
+      - name: Warm up github.com connectivity
+        run: |
+          for i in 1 2 3 4 5; do
+            curl -sSf -o /dev/null --connect-timeout 10 https://github.com && exit 0
+            echo "github.com unreachable (attempt $i), retrying in 15s"; sleep 15
+          done
+          echo "still unreachable after 5 attempts; proceeding to checkout anyway"
+
       - name: Checkout chao-test codebase
         uses: actions/checkout@v4
 
@@ -162,6 +178,14 @@ jobs:
         ]
 
     steps:
+      - name: Warm up github.com connectivity
+        run: |
+          for i in 1 2 3 4 5; do
+            curl -sSf -o /dev/null --connect-timeout 10 https://github.com && exit 0
+            echo "github.com unreachable (attempt $i), retrying in 15s"; sleep 15
+          done
+          echo "still unreachable after 5 attempts; proceeding to checkout anyway"
+
       - name: Checkout chao-test codebase
         uses: actions/checkout@v4
 
@@ -268,6 +292,14 @@ jobs:
         ]
 
     steps:
+      - name: Warm up github.com connectivity
+        run: |
+          for i in 1 2 3 4 5; do
+            curl -sSf -o /dev/null --connect-timeout 10 https://github.com && exit 0
+            echo "github.com unreachable (attempt $i), retrying in 15s"; sleep 15
+          done
+          echo "still unreachable after 5 attempts; proceeding to checkout anyway"
+
       - name: Checkout chao-test codebase
         uses: actions/checkout@v4
 
