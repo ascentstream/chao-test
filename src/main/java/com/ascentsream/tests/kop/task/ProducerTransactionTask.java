@@ -118,6 +118,16 @@ public class ProducerTransactionTask {
         return maxStallMs;
     }
 
+    /**
+     * Wall-clock of the last send-count progress. Unlike {@link #getMaxStallMs()}
+     * (which only records stalls that RESUMED), reading this after the wait loop
+     * measures the TERMINAL stall: a producer wedged until the budget expired
+     * reports a stall of nearly the whole budget here.
+     */
+    public long getLastProgressAtMs() {
+        return lastProgressAtMs;
+    }
+
     private void sendAllBatches() {
         int oneTopicSendNum = producerMessages.get(topics[0]).size();
         for (int i = 0; i < oneTopicSendNum && !isDone; i++) {
@@ -218,6 +228,12 @@ public class ProducerTransactionTask {
                 sendCount.get(), sendFailedCount.get(), isDone);
     }
 
+    private static final int ABORT_RETRY_MAX = 3;
+
+    // updated on every send-count progress; read after the wait loop to measure the
+    // TERMINAL stall - the never-resumed wedge the resumed-stall metric cannot see
+    private volatile long lastProgressAtMs = System.currentTimeMillis();
+
     private void monitorSend() {
         int oneTopicSendNum = producerMessages.get(topics[0]).size();
         int sendAllNum = oneTopicSendNum * topics.length;
@@ -238,6 +254,7 @@ public class ProducerTransactionTask {
                     maxStallMs = Math.max(maxStallMs, stall);
                     lastProgress = current;
                     lastProgressAt = System.currentTimeMillis();
+                    lastProgressAtMs = lastProgressAt;
                 }
             } catch (InterruptedException e) {
                 // break, not re-interrupt-and-continue: sleeping with the flag set
@@ -306,18 +323,28 @@ public class ProducerTransactionTask {
     private void abortOrRecreate() {
         try {
             int retry = 0;
-            while (!isDone) {
+            while (!isDone && retry < ABORT_RETRY_MAX) {
                 try {
                     retry++;
                     producer.abortTransaction();
                     return;
                 } catch (TimeoutException ex) {
-                    log.warn("abortTransaction timeOut, will retry {}, ", retry, ex);
+                    log.warn("abortTransaction timeOut, retry {}/{}", retry, ABORT_RETRY_MAX, ex);
                 } catch (ProducerFencedException | OutOfOrderSequenceException ex) {
                     log.warn("abort fenced, will recreate producer", ex);
                     creatProducer();
                     return;
                 }
+            }
+            if (!isDone) {
+                // An abort that never completes pins the whole producer for the rest of
+                // the run (loop20 cycle 10, 2026-12-19: retry 19+ at ~20s each, zero
+                // progress for 600s). Recreate instead: a fresh InitProducerId fences
+                // this producerId broker-side, which force-aborts the stuck transaction -
+                // the recovery this client cannot obtain by waiting.
+                log.warn("abortTransaction timed out {} times, recreating producer to fence the stuck transaction",
+                        ABORT_RETRY_MAX);
+                creatProducer();
             }
         } catch (Exception ex) {
             log.error("abortTransaction error, will recreate producer", ex);

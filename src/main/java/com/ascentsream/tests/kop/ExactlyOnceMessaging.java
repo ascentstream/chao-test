@@ -57,6 +57,17 @@ public class ExactlyOnceMessaging {
         System.exit(checkSuc ? 0 : 1);
     }
 
+    /**
+     * A run is only complete when the producer ACCOUNTED for every message: sent
+     * (in the offset csv) or definitively skipped (ambiguous commit timeout).
+     * A terminally wedged producer whose consumer happened to receive the sent
+     * prefix must fail the verdict - that shape read as green on 2026-12-19
+     * (loop20 cycle 10: sent 472/2000, zero failures, "chao test result : true").
+     */
+    static boolean producerAccountedFor(int sentCount, int sendFailedCount, int msgTotalNum) {
+        return sentCount + sendFailedCount >= msgTotalNum;
+    }
+
     private static boolean run() throws ExecutionException, InterruptedException, IOException {
         String originMsgFilePrefix = DATA_ROOT_PATH + "/chao_test/origin/";
         String consumerMsgFile = DATA_ROOT_PATH + "/chao_test/exactly-once/consumer/" + "revive-messaging.csv";
@@ -295,9 +306,27 @@ public class ExactlyOnceMessaging {
             boolean recoveryOk = maxStallMs <= budgetMs;
             log.info("recovery-report: max send-progress stall {} ms, budget {} ms : {}",
                     maxStallMs, budgetMs, recoveryOk);
+            // the resumed-stall metric cannot see the terminal wedge: measure it
+            // directly from the last send-progress timestamp
+            long terminalStallMs = System.currentTimeMillis() - producerTask.getLastProgressAtMs();
+            log.info("recovery-report: terminal send-progress stall {} ms", terminalStallMs);
+            // producer-completion gate: a producer that never accounted for every
+            // message (sent + skipped) terminally wedged - the consumer receiving
+            // exactly the sent prefix must NOT read as green (loop20 cycle 10,
+            // 2026-12-19: sent 472/2000, zero failures, verdict true)
+            boolean producerAccounted = producerAccountedFor(
+                    sendCount.get(), producerTask.getSendFailedCount().get(), msgTotalNum);
+            if (!producerAccounted) {
+                log.error("producer wedge: accounted {}/{} messages (sent {} + skipped {}) - "
+                        + "a terminally wedged producer is a recovery failure regardless of "
+                        + "the prefix the consumer saw",
+                        sendCount.get() + producerTask.getSendFailedCount().get(), msgTotalNum,
+                        sendCount.get(), producerTask.getSendFailedCount().get());
+            }
             // producer-side check gates the verdict too: non-incrementing offsets are
             // an exactly-once violation even if the consumer-side multiset matches
             checkSuc = checkProduceSuc
+                    && producerAccounted
                     && recoveryOk
                     && DataUtil.checkExactlyConsumer(producerMessages, producerOffsetFile, consumerMsgFile);
         } catch (Exception e) {
