@@ -124,13 +124,28 @@ public final class KafkaClientUtils {
     public static AdminClient createKafkaAdmin(String bootstrapServers) {
         final Properties props = new Properties();
         props.put(ProducerConfig.BOOTSTRAP_SERVERS_CONFIG, bootstrapServers);
-        while (true) {
+        // The watchdog calls this from inside the verdict wait loop. Without the sleep
+        // an unreachable bootstrap (pod-chaos DNS outage fails address validation
+        // instantly, no I/O) turned this into a hot loop: ~19k stack traces/second,
+        // 135k lines in 7s on 2026-12-19 (eo-chaos-pod), flooding stdout past the
+        // kubelet rotation and pinning a core. Bounded retries with backoff; past the
+        // cap the caller's verdict path sees a clean failure instead of a wedged main.
+        final int maxAttempts = 120;
+        for (int attempt = 1; attempt <= maxAttempts; attempt++) {
             try {
                 return AdminClient.create(props);
             } catch (Exception e) {
-                log.error("new adminClient error, ", e);
+                log.error("new adminClient error (attempt {}/{}), ", attempt, maxAttempts, e);
+                try {
+                    Thread.sleep(1000);
+                } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                    throw new IllegalStateException("interrupted while creating admin client", ie);
+                }
             }
         }
+        throw new IllegalStateException(
+                "admin client creation failed after " + maxAttempts + " attempts (bootstrap unreachable?)");
     }
 
     public static <K, V> Map<K, V> listToMap(final List<K> list,
