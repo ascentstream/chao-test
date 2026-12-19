@@ -15,6 +15,11 @@ extra_jvm_opts=${EXTRA_JVM_OPTS:-""}
 
 spec='
 {
+  "metadata": {
+    "labels": {
+      "app": "chao-test"
+    }
+  },
   "spec": {
     "containers": [
       {
