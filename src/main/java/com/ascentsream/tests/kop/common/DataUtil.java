@@ -207,17 +207,21 @@ public class DataUtil {
     }
 
     /**
-     * check Exactly Consumer: the received records must match the produced records
-     * per topic as a multiset (every value exactly once per topic). Duplicate
-     * deliveries, lost messages and unexpected values all fail the check.
+     * check Exactly Consumer: completeness (every SENT record delivered at least once,
+     * judged against the producer offset csv) + purity (no delivered record from outside
+     * the ORIGIN universe). Bounded duplicate deliveries are protocol-legal read_committed
+     * redelivery after rebalance (asp-kop#422, closed) and only WARN. Delivered values
+     * from an ambiguously-skipped batch (commit timed out client-side but committed
+     * server-side) are origin data and pass: under read_committed, their delivery is
+     * itself proof of the commit.
      *
      * @param producerMessages topic -> origin "key,value" records
-     * @param producerOffsetFile unused here; producer-side offsets are verified
-     *                           separately by checkSendOffsetIncrement
+     * @param producerOffsetFile producer offset csv [partition, offset, value, topic]
+     *                           — the SENT universe (completeness basis)
      * @param consumerMsgFile [partition, offset, key, value, topic]
      *      0,1,key_8,999,transaction-1
      *      0,2,key_9,1000,transaction-2
-     * @return boolean true only when every topic received exactly its produced values
+     * @return boolean true when completeness + purity hold
      *
      */
     public static boolean checkExactlyConsumer(Map<String, List<String>> producerMessages, String producerOffsetFile,
@@ -288,14 +292,30 @@ public class DataUtil {
             }
         }));
         // log values or topics that were never produced; foreign data FAILS the check
-        // (this is what a real EOS violation — delivery of aborted/uncommitted
-        // records — looks like on the consumer side)
+        // (this is what a real EOS violation — delivery of records from outside the
+        // produced universe — looks like on the consumer side).
+        // Purity is judged against the ORIGIN universe, not the sent csv: a batch whose
+        // commitTxn timed out is skipped by the producer (absent from the csv) yet may
+        // have actually committed server-side — under read_committed, delivery of those
+        // records is itself proof of the commit (overnight c28/c36, 2026-12-18), so
+        // their values are not foreign. Values that were never produced at all still
+        // fail here.
+        Map<String, java.util.Set<Integer>> originUniverse = new HashMap<>();
+        producerMessages.forEach((topic, messages) -> {
+            java.util.Set<Integer> values = originUniverse.computeIfAbsent(topic, __ -> new java.util.HashSet<>());
+            for (String str : messages) {
+                String[] parts = str.split(",");
+                if (parts.length > 1) {
+                    values.add(Integer.valueOf(parts[1]));
+                }
+            }
+        });
         boolean[] foreign = {false};
         actual.forEach((topic, valueCounts) -> valueCounts.forEach((value, actualCount) -> {
-            long expectCount = expected.getOrDefault(topic, Collections.emptyMap()).getOrDefault(value, 0L);
-            if (expectCount == 0) {
+            if (!originUniverse.getOrDefault(topic, Collections.emptySet()).contains(value)) {
                 foreign[0] = true;
-                log.warn("unexpected data: topic {}, value {}, count {}", topic, value, actualCount);
+                log.warn("unexpected data (outside produced universe): topic {}, value {}, count {}",
+                        topic, value, actualCount);
             }
         }));
 

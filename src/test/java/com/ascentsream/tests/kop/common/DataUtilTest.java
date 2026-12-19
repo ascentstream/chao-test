@@ -126,6 +126,51 @@ class DataUtilTest {
     }
 
     @Test
+    void ambiguousSkipBatchDeliveredPassesCheck() throws IOException {
+        // overnight c28/c36 signature (2026-12-18): a batch whose commitTxn timed out is
+        // skipped by the producer (not in the offset csv), but the transaction actually
+        // COMMITTED server-side and the records were delivered. Under read_committed,
+        // delivery is itself proof of commit — the values are origin data, not foreign
+        // injections, and the check must pass. Purity is judged against the ORIGIN
+        // universe; completeness stays judged against the sent csv.
+        Map<String, List<String>> origin = new HashMap<>();
+        origin.put("t1", Arrays.asList("k,1", "k,2", "k,3"));
+        Path producerFile = writeConsumerFile("sent-skip.csv", Arrays.asList(
+                "partition,offset,value,topic",
+                "0,0,1,t1",
+                "0,2,2,t1"));
+        // value 3 was never recorded as sent (ambiguous skip) but WAS delivered
+        Path consumerFile = writeConsumerFile("delivered-skip.csv", Arrays.asList(
+                CONSUMER_TITLE,
+                "0,0,null,1,t1",
+                "0,2,null,2,t1",
+                "0,4,null,3,t1"));
+
+        assertTrue(DataUtil.checkExactlyConsumer(origin, producerFile.toString(), consumerFile.toString()),
+                "delivery of an ambiguously-skipped batch proves the commit and must pass");
+    }
+
+    @Test
+    void foreignOutsideOriginStillFailsWithProducerCsv() throws IOException {
+        // the origin-universe relaxation must NOT open the door to foreign data:
+        // a delivered value that was never produced at all still fails.
+        Map<String, List<String>> origin = new HashMap<>();
+        origin.put("t1", Arrays.asList("k,1", "k,2"));
+        Path producerFile = writeConsumerFile("sent-foreign.csv", Arrays.asList(
+                "partition,offset,value,topic",
+                "0,0,1,t1",
+                "0,2,2,t1"));
+        Path consumerFile = writeConsumerFile("delivered-foreign.csv", Arrays.asList(
+                CONSUMER_TITLE,
+                "0,0,null,1,t1",
+                "0,2,null,2,t1",
+                "0,9,null,999,t1"));
+
+        assertFalse(DataUtil.checkExactlyConsumer(origin, producerFile.toString(), consumerFile.toString()),
+                "delivered value outside the origin universe must still fail");
+    }
+
+    @Test
     void missingConsumerFileFailsCheck() throws IOException {
         Map<String, List<String>> origin = new HashMap<>();
         origin.put("t1", Arrays.asList("k,1"));
