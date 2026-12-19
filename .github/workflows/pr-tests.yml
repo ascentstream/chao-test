@@ -19,6 +19,20 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
+      - name: Warm up github.com connectivity
+        # ANY HTTP status code means the network path works - checkout uses
+        # authenticated git, so anonymous rate limits (403/429) are not fatal.
+        # Only a connection failure (code 000) is worth retrying.
+        run: |
+          for i in 1 2 3 4 5; do
+            code=$(curl -s -o /dev/null -w '%{http_code}' --connect-timeout 10 https://github.com || true)
+            if [ -n "$code" ] && [ "$code" != "000" ]; then
+              echo "github.com reachable (HTTP $code)"; exit 0
+            fi
+            echo "github.com unreachable (attempt $i, code=$code), retrying in 15s"; sleep 15
+          done
+          echo "still unreachable after 5 attempts; proceeding to checkout anyway"
+
       - name: Checkout chao-test codebase
         uses: actions/checkout@v4
       - uses: actions/setup-java@v4
@@ -106,6 +120,20 @@ jobs:
         ]
 
     steps:
+      - name: Warm up github.com connectivity
+        # ANY HTTP status code means the network path works - checkout uses
+        # authenticated git, so anonymous rate limits (403/429) are not fatal.
+        # Only a connection failure (code 000) is worth retrying.
+        run: |
+          for i in 1 2 3 4 5; do
+            code=$(curl -s -o /dev/null -w '%{http_code}' --connect-timeout 10 https://github.com || true)
+            if [ -n "$code" ] && [ "$code" != "000" ]; then
+              echo "github.com reachable (HTTP $code)"; exit 0
+            fi
+            echo "github.com unreachable (attempt $i, code=$code), retrying in 15s"; sleep 15
+          done
+          echo "still unreachable after 5 attempts; proceeding to checkout anyway"
+
       - name: Checkout chao-test codebase
         uses: actions/checkout@v4
 
@@ -120,13 +148,18 @@ jobs:
           chaos-mesh-config: ${{ matrix.test.chaos-mesh-config }}
           repo-path: ${{ env.REPO_PATH }}
 
+      # always collect: green runs upload the slim set (chao-test log + CSVs +
+      # redelivery report, a few hundred KB) so every run stays reviewable;
+      # failures upload the full forensic bundle as before
       - name: package reports
-        if: failure()
+        if: always()
+        env:
+          ARTIFACT_MODE: ${{ job.status == 'success' && 'slim' || 'full' }}
         run: ${{ env.REPO_PATH }}/scripts/collect-artifacts.sh "${{ matrix.test.name }}"
 
       - uses: actions/upload-artifact@v4
         name: upload reports
-        if: failure()
+        if: always()
         with:
           name: artifacts-${{ matrix.test.name }}
           path: artifacts-${{ matrix.test.name }}.zip
@@ -157,6 +190,20 @@ jobs:
         ]
 
     steps:
+      - name: Warm up github.com connectivity
+        # ANY HTTP status code means the network path works - checkout uses
+        # authenticated git, so anonymous rate limits (403/429) are not fatal.
+        # Only a connection failure (code 000) is worth retrying.
+        run: |
+          for i in 1 2 3 4 5; do
+            code=$(curl -s -o /dev/null -w '%{http_code}' --connect-timeout 10 https://github.com || true)
+            if [ -n "$code" ] && [ "$code" != "000" ]; then
+              echo "github.com reachable (HTTP $code)"; exit 0
+            fi
+            echo "github.com unreachable (attempt $i, code=$code), retrying in 15s"; sleep 15
+          done
+          echo "still unreachable after 5 attempts; proceeding to checkout anyway"
+
       - name: Checkout chao-test codebase
         uses: actions/checkout@v4
 
@@ -171,13 +218,18 @@ jobs:
           chaos-mesh-config: ${{ matrix.test.chaos-mesh-config }}
           repo-path: ${{ env.REPO_PATH }}
 
+      # always collect: green runs upload the slim set (chao-test log + CSVs +
+      # redelivery report, a few hundred KB) so every run stays reviewable;
+      # failures upload the full forensic bundle as before
       - name: package reports
-        if: failure()
+        if: always()
+        env:
+          ARTIFACT_MODE: ${{ job.status == 'success' && 'slim' || 'full' }}
         run: ${{ env.REPO_PATH }}/scripts/collect-artifacts.sh "${{ matrix.test.name }}"
 
       - uses: actions/upload-artifact@v4
         name: upload reports
-        if: failure()
+        if: always()
         with:
           name: artifacts-${{ matrix.test.name }}
           path: artifacts-${{ matrix.test.name }}.zip
@@ -197,6 +249,10 @@ jobs:
       TOPIC_PARTITION: 10
       MAX_WAITING_TIME: 600
       MAIN_CLASS: com.ascentsream.tests.kop.ExactlyOnceMessaging
+      # per-matrix-entry JVM system properties for discriminating experiments
+      # (job-level env supports the matrix context; composite-action steps do
+      # not inherit caller-step env)
+      EXTRA_JVM_OPTS: ${{ matrix.test.extra-opts || '' }}
 
     strategy:
       # other jobs should run even if one test fails
@@ -239,9 +295,107 @@ jobs:
             name: "eo-chaos-mix",
             chaos-mesh-config: "deploy/chaos-mesh/chaos-mesh-mix-chaos.yaml"
           },
+          {
+            # bookie-kill ladder with INFINITE retention: KoP data topics carry no
+            # Pulsar subscriptions (group state lives in __consumer_offsets, fetch
+            # reads via non-durable cursors), so nothing but retention gates trim -
+            # a finite retention deletes data under any blocked consumer (Kafka
+            # parity: slow consumers past retention lose data). The retention=1min
+            # variant lost data 3/3 by that mechanism (archives 1017/1143/1154);
+            # only the infinite-retention variant is a valid EOS scenario.
+            name: "eo-chaos-bookie-noret",
+            chaos-mesh-config: "deploy/chaos-mesh/chaos-mesh-bookie-chaos.yaml",
+            extra-opts: "-DCHAO_RETENTION_MINUTES=-1 -DCHAO_COMPACTION_FODDER=true"
+          },
         ]
 
     steps:
+      - name: Warm up github.com connectivity
+        # ANY HTTP status code means the network path works - checkout uses
+        # authenticated git, so anonymous rate limits (403/429) are not fatal.
+        # Only a connection failure (code 000) is worth retrying.
+        run: |
+          for i in 1 2 3 4 5; do
+            code=$(curl -s -o /dev/null -w '%{http_code}' --connect-timeout 10 https://github.com || true)
+            if [ -n "$code" ] && [ "$code" != "000" ]; then
+              echo "github.com reachable (HTTP $code)"; exit 0
+            fi
+            echo "github.com unreachable (attempt $i, code=$code), retrying in 15s"; sleep 15
+          done
+          echo "still unreachable after 5 attempts; proceeding to checkout anyway"
+
+      - name: Checkout chao-test codebase
+        uses: actions/checkout@v4
+
+      - name: Download chao-test image
+        uses: actions/download-artifact@v4
+        with:
+          name: chao-test-image
+          path: /tmp
+      - uses: ./.github/actions/run-chaos-test
+        with:
+          test-name: ${{ matrix.test.name }}
+          chaos-mesh-config: ${{ matrix.test.chaos-mesh-config }}
+          repo-path: ${{ env.REPO_PATH }}
+
+      # always collect: green runs upload the slim set (chao-test log + CSVs +
+      # redelivery report, a few hundred KB) so every run stays reviewable;
+      # failures upload the full forensic bundle as before
+      - name: package reports
+        if: always()
+        env:
+          ARTIFACT_MODE: ${{ job.status == 'success' && 'slim' || 'full' }}
+        run: ${{ env.REPO_PATH }}/scripts/collect-artifacts.sh "${{ matrix.test.name }}"
+
+      - uses: actions/upload-artifact@v4
+        name: upload reports
+        if: always()
+        with:
+          name: artifacts-${{ matrix.test.name }}
+          path: artifacts-${{ matrix.test.name }}.zip
+  # #424 (asp-kop) targeted repro: short broker->client loss bursts manufacturing
+  # the "append lands, ack lost, abort, next produce collides" recipe at a much
+  # higher rate than the generic scenarios. Kept as its own job so the default
+  # 20-entry matrix stays untouched.
+  eo-chaos-424-repro:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      REPO_PATH: ${{ github.workspace }}
+      AS_PLATFORM_IMAGE_TAG: chao-test-latest
+      REGISTRY_USERNAME: ${{ secrets.ASCENTSTREAM_DOCKER_USERNAME }}
+      REGISTRY_PASSWORD: ${{ secrets.ASCENTSTREAM_DOCKER_PASSWORD }}
+      KAFKA_BOOTSTRAP_SERVERS: pulsar-asp-broker-headless:9092
+      SEND_MSG_COUNT: 1000
+      TOPIC: transaction-1,transaction-2
+      TOPIC_PARTITION: 10
+      MAX_WAITING_TIME: 600
+      MAIN_CLASS: com.ascentsream.tests.kop.ExactlyOnceMessaging
+      EXTRA_JVM_OPTS: ${{ matrix.test.extra-opts || '' }}
+
+    strategy:
+      fail-fast: false
+      matrix:
+        test: [
+          {
+            name: "eo-chaos-netloss-burst",
+            chaos-mesh-config: "deploy/chaos-mesh/chaos-mesh-netloss-burst.yaml"
+          }
+        ]
+
+    steps:
+      - name: Warm up github.com connectivity
+        run: |
+          for i in 1 2 3 4 5; do
+            code=$(curl -s -o /dev/null -w '%{http_code}' --connect-timeout 10 https://github.com || true)
+            if [ -n "$code" ] && [ "$code" != "000" ]; then
+              echo "github.com reachable (HTTP $code)"; exit 0
+            fi
+            echo "github.com unreachable (attempt $i, code=$code), retrying in 15s"; sleep 15
+          done
+          echo "still unreachable after 5 attempts; proceeding to checkout anyway"
+
       - name: Checkout chao-test codebase
         uses: actions/checkout@v4
 
@@ -257,12 +411,14 @@ jobs:
           repo-path: ${{ env.REPO_PATH }}
 
       - name: package reports
-        if: failure()
+        if: always()
+        env:
+          ARTIFACT_MODE: ${{ job.status == 'success' && 'slim' || 'full' }}
         run: ${{ env.REPO_PATH }}/scripts/collect-artifacts.sh "${{ matrix.test.name }}"
 
       - uses: actions/upload-artifact@v4
         name: upload reports
-        if: failure()
+        if: always()
         with:
           name: artifacts-${{ matrix.test.name }}
           path: artifacts-${{ matrix.test.name }}.zip

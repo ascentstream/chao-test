@@ -26,7 +26,7 @@ if [ -z "${REPO_PATH:-}" ]; then
   REPO_PATH="$(cd "$(dirname "$0")/.." && pwd)"
 fi
 
-echo "=== Collecting artifacts for test: $TEST_NAME (heap-dump: $WITH_HEAP) ==="
+echo "=== Collecting artifacts for test: $TEST_NAME (heap-dump: $WITH_HEAP, mode: ${ARTIFACT_MODE:-full}) ==="
 
 rm -rf artifacts
 mkdir -p artifacts/chao-test artifacts/pulsar
@@ -35,6 +35,64 @@ mkdir -p artifacts/chao-test artifacts/pulsar
 kubectl -n "$NAMESPACE" logs chao-test > "$CURRENT_DIR/artifacts/chao-test/chao-test.log" 2>&1 || true
 if [ -x "$REPO_PATH/scripts/cp-logs-from-kind.sh" ]; then
   "$REPO_PATH/scripts/cp-logs-from-kind.sh" "$CURRENT_DIR/artifacts/chao-test" || true
+fi
+
+# SLIM MODE (green runs): the section above is all we keep — harness log with the
+# verdict/recovery/redelivery report lines plus the client CSVs (small). Skipping
+# the per-pod log/jstack sweeps keeps green-run artifacts at a few hundred KB while
+# still making every run reviewable; failures always get the full forensic bundle.
+# One exception: a bounded compaction evidence file from the bookies (effective
+# compaction config + last compaction activity lines) so green runs can still
+# prove the compaction test profile (bkidx jar, commit 50d3888) is engaged.
+if [ "${ARTIFACT_MODE:-full}" == "slim" ]; then
+  while IFS= read -r pod; do
+    [ -z "$pod" ] && continue
+    pod_name=${pod#pod/}
+    out="$CURRENT_DIR/artifacts/pulsar/${pod_name}-compaction.txt"
+    {
+      echo "== effective compaction config ($pod_name) =="
+      kubectl -n "$NAMESPACE" exec "$pod_name" -- sh -c \
+        'grep -iE "compaction|gcWaitTime|entryLogSizeLimit" /pulsar/conf/bookkeeper.conf 2>/dev/null' \
+        2>/dev/null || echo "(conf unavailable)"
+      echo "== pod env delivery (PULSAR_PREFIX_* compaction/gc keys) =="
+      # closes the delivery-chain blind spot: if a key is in the ConfigMap but not
+      # here, envFrom is the culprit; if here but not in the conf, the apply script
+      kubectl -n "$NAMESPACE" exec "$pod_name" -- sh -c \
+        'env | grep -iE "PULSAR_PREFIX.*(compact|gcwait|entrylogsizelimit)" | sort' \
+        2>/dev/null || echo "(env unavailable)"
+      echo "== last compaction activity lines ($pod_name) =="
+      # pod-side: bookie file logs (usually empty - bookies log to stdout)
+      kubectl -n "$NAMESPACE" exec "$pod_name" -- sh -c \
+        'grep -hiE "compact" /pulsar/logs/*.log* 2>/dev/null | tail -50' \
+        2>/dev/null
+      # runner-side: bookie stdout via kubelet (NOT inside the exec - the pod has
+      # no kubectl binary; a kubectl-inside-exec is silently swallowed)
+      kubectl -n "$NAMESPACE" logs "$pod_name" --tail=5000 2>/dev/null \
+        | grep -iE "compact" | tail -50
+      echo "== compaction activity (PREVIOUS container - the chaos-killed one holds \
+the fodder-death window) ($pod_name) =="
+      kubectl -n "$NAMESPACE" logs "$pod_name" --previous --tail=8000 2>/dev/null \
+        | grep -iE "compact" | tail -80
+    } > "$out" 2>&1 || true
+  done < <(kubectl -n "$NAMESPACE" get pods \
+            -l "cluster=pulsar-asp,component=bookie,!job-name" -o name 2>/dev/null)
+  # runner-side streamed bookie stdout (survives pod-kill; run-chao-test.sh loop)
+  if [ -d "$CURRENT_DIR/bookie-stdout" ]; then
+    cp -R "$CURRENT_DIR/bookie-stdout" "$CURRENT_DIR/artifacts/pulsar/" 2>/dev/null || true
+  fi
+  # the first link of the delivery chain: the operator-generated conf ConfigMap
+  # (custom keys enter here before envFrom delivers them to the pod)
+  {
+    echo "== bookie conf ConfigMaps (compaction/gc custom keys) =="
+    for cm in $(kubectl -n "$NAMESPACE" get cm -o name 2>/dev/null | grep -i bookie); do
+      echo "--- $cm ---"
+      kubectl -n "$NAMESPACE" get "$cm" -o yaml 2>/dev/null \
+        | grep -iE "compact|gcwait|entrylogsizelimit" | head -30
+    done
+  } > "$CURRENT_DIR/artifacts/pulsar/bookie-configmaps.txt" 2>&1 || true
+  zip -r "artifacts-${TEST_NAME}.zip" artifacts/chao-test artifacts/pulsar >/dev/null
+  echo "=== Built slim artifacts-${TEST_NAME}.zip ==="
+  exit 0
 fi
 
 # 2. Per-pod logs for broker / bookie / zookeeper via label selector
@@ -53,6 +111,43 @@ for role in broker bookie zookeeper; do
     echo "  logs: $pod_name"
     kubectl -n "$NAMESPACE" logs "$pod_name" $LOG_FLAGS \
       > "$CURRENT_DIR/artifacts/pulsar/$pod_name.log" 2>&1 || true
+  done < <(kubectl -n "$NAMESPACE" get pods \
+            -l "cluster=pulsar-asp,component=${role},!job-name" \
+            -o name 2>/dev/null)
+done
+
+# 2b. file-appender logs from inside the pods: `kubectl logs` reads the kubelet
+# stdout segment which kubelet rotates at ~10MB, so high-volume runs (DEBUG on)
+# lose everything before the last rotation. The log4j2 files under /pulsar/logs
+# keep the full window including rotated segments.
+for role in broker bookie zookeeper; do
+  while IFS= read -r pod; do
+    [ -z "$pod" ] && continue
+    pod_name=${pod#pod/}
+    log_dir="$CURRENT_DIR/artifacts/pulsar/${pod_name}-files"
+    mkdir -p "$log_dir"
+    echo "  file logs: $pod_name"
+    for f in $(kubectl -n "$NAMESPACE" exec "$pod_name" -- \
+        sh -c 'ls /pulsar/logs/*.log* 2>/dev/null' 2>/dev/null); do
+      kubectl -n "$NAMESPACE" exec "$pod_name" -- cat "$f" \
+          > "$log_dir/$(basename "$f")" 2>/dev/null || true
+    done
+  done < <(kubectl -n "$NAMESPACE" get pods \
+            -l "cluster=pulsar-asp,component=${role},!job-name" \
+            -o name 2>/dev/null)
+done
+
+# 2c. thread dumps from broker pods: the definitive evidence for lock-wedge class
+#     failures (a thread holding the transaction metadata/state lock forever shows
+#     up here even when every log line is silent)
+for role in broker bookie zookeeper; do
+  while IFS= read -r pod; do
+    [ -z "$pod" ] && continue
+    pod_name=${pod#pod/}
+    echo "  jstack: $pod_name"
+    kubectl -n "$NAMESPACE" exec "$pod_name" -- sh -c \
+      "jcmd 1 Thread.print 2>/dev/null || \$JAVA_HOME/bin/jcmd 1 Thread.print 2>/dev/null || true" \
+      > "$CURRENT_DIR/artifacts/pulsar/${pod_name}-jstack.txt" 2>&1 || true
   done < <(kubectl -n "$NAMESPACE" get pods \
             -l "cluster=pulsar-asp,component=${role},!job-name" \
             -o name 2>/dev/null)
