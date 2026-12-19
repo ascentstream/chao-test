@@ -59,7 +59,7 @@ spec:
       templateType: NetworkChaos
       networkChaos:
         action: loss
-        direction: remote
+        direction: to
         loss:
           loss: '100'
           correlation: '100'
@@ -76,12 +76,13 @@ spec:
               - pulsar-cluster
             labelSelectors:
               app: chao-test
+          mode: all
     - name: gap-1
       deadline: 8s
       templateType: NetworkChaos
       networkChaos:
         action: loss
-        direction: remote
+        direction: to
         loss:
           loss: '0'
           correlation: '100'
@@ -98,12 +99,13 @@ spec:
               - pulsar-cluster
             labelSelectors:
               app: chao-test
+          mode: all
     - name: burst-2
       deadline: 10s
       templateType: NetworkChaos
       networkChaos:
         action: loss
-        direction: remote
+        direction: to
         loss:
           loss: '100'
           correlation: '100'
@@ -120,12 +122,13 @@ spec:
               - pulsar-cluster
             labelSelectors:
               app: chao-test
+          mode: all
     - name: gap-2
       deadline: 8s
       templateType: NetworkChaos
       networkChaos:
         action: loss
-        direction: remote
+        direction: to
         loss:
           loss: '0'
           correlation: '100'
@@ -142,12 +145,13 @@ spec:
               - pulsar-cluster
             labelSelectors:
               app: chao-test
+          mode: all
     - name: burst-3
       deadline: 10s
       templateType: NetworkChaos
       networkChaos:
         action: loss
-        direction: remote
+        direction: to
         loss:
           loss: '100'
           correlation: '100'
@@ -164,12 +168,13 @@ spec:
               - pulsar-cluster
             labelSelectors:
               app: chao-test
+          mode: all
     - name: gap-3
       deadline: 8s
       templateType: NetworkChaos
       networkChaos:
         action: loss
-        direction: remote
+        direction: to
         loss:
           loss: '0'
           correlation: '100'
@@ -186,12 +191,13 @@ spec:
               - pulsar-cluster
             labelSelectors:
               app: chao-test
+          mode: all
     - name: burst-4
       deadline: 10s
       templateType: NetworkChaos
       networkChaos:
         action: loss
-        direction: remote
+        direction: to
         loss:
           loss: '100'
           correlation: '100'
@@ -208,12 +214,13 @@ spec:
               - pulsar-cluster
             labelSelectors:
               app: chao-test
+          mode: all
     - name: gap-4
       deadline: 8s
       templateType: NetworkChaos
       networkChaos:
         action: loss
-        direction: remote
+        direction: to
         loss:
           loss: '0'
           correlation: '100'
@@ -230,12 +237,13 @@ spec:
               - pulsar-cluster
             labelSelectors:
               app: chao-test
+          mode: all
     - name: burst-5
       deadline: 10s
       templateType: NetworkChaos
       networkChaos:
         action: loss
-        direction: remote
+        direction: to
         loss:
           loss: '100'
           correlation: '100'
@@ -252,12 +260,13 @@ spec:
               - pulsar-cluster
             labelSelectors:
               app: chao-test
+          mode: all
     - name: gap-5
       deadline: 8s
       templateType: NetworkChaos
       networkChaos:
         action: loss
-        direction: remote
+        direction: to
         loss:
           loss: '0'
           correlation: '100'
@@ -274,12 +283,13 @@ spec:
               - pulsar-cluster
             labelSelectors:
               app: chao-test
+          mode: all
     - name: burst-6
       deadline: 10s
       templateType: NetworkChaos
       networkChaos:
         action: loss
-        direction: remote
+        direction: to
         loss:
           loss: '100'
           correlation: '100'
@@ -296,12 +306,13 @@ spec:
               - pulsar-cluster
             labelSelectors:
               app: chao-test
+          mode: all
     - name: gap-6
       deadline: 8s
       templateType: NetworkChaos
       networkChaos:
         action: loss
-        direction: remote
+        direction: to
         loss:
           loss: '0'
           correlation: '100'
@@ -318,12 +329,13 @@ spec:
               - pulsar-cluster
             labelSelectors:
               app: chao-test
+          mode: all
     - name: burst-7
       deadline: 10s
       templateType: NetworkChaos
       networkChaos:
         action: loss
-        direction: remote
+        direction: to
         loss:
           loss: '100'
           correlation: '100'
@@ -340,12 +352,13 @@ spec:
               - pulsar-cluster
             labelSelectors:
               app: chao-test
+          mode: all
     - name: gap-7
       deadline: 8s
       templateType: NetworkChaos
       networkChaos:
         action: loss
-        direction: remote
+        direction: to
         loss:
           loss: '0'
           correlation: '100'
@@ -362,12 +375,13 @@ spec:
               - pulsar-cluster
             labelSelectors:
               app: chao-test
+          mode: all
     - name: burst-8
       deadline: 10s
       templateType: NetworkChaos
       networkChaos:
         action: loss
-        direction: remote
+        direction: to
         loss:
           loss: '100'
           correlation: '100'
@@ -384,12 +398,13 @@ spec:
               - pulsar-cluster
             labelSelectors:
               app: chao-test
+          mode: all
     - name: gap-8
       deadline: 8s
       templateType: NetworkChaos
       networkChaos:
         action: loss
-        direction: remote
+        direction: to
         loss:
           loss: '0'
           correlation: '100'
@@ -406,12 +421,13 @@ spec:
               - pulsar-cluster
             labelSelectors:
               app: chao-test
+          mode: all
     - name: burst-9
       deadline: 10s
       templateType: NetworkChaos
       networkChaos:
         action: loss
-        direction: remote
+        direction: to
         loss:
           loss: '100'
           correlation: '100'
@@ -428,12 +444,13 @@ spec:
               - pulsar-cluster
             labelSelectors:
               app: chao-test
+          mode: all
     - name: gap-9
       deadline: 8s
       templateType: NetworkChaos
       networkChaos:
         action: loss
-        direction: remote
+        direction: to
         loss:
           loss: '0'
           correlation: '100'
@@ -450,12 +467,13 @@ spec:
               - pulsar-cluster
             labelSelectors:
               app: chao-test
+          mode: all
     - name: burst-10
       deadline: 10s
       templateType: NetworkChaos
       networkChaos:
         action: loss
-        direction: remote
+        direction: to
         loss:
           loss: '100'
           correlation: '100'
@@ -472,12 +490,13 @@ spec:
               - pulsar-cluster
             labelSelectors:
               app: chao-test
+          mode: all
     - name: gap-10
       deadline: 8s
       templateType: NetworkChaos
       networkChaos:
         action: loss
-        direction: remote
+        direction: to
         loss:
           loss: '0'
           correlation: '100'
@@ -494,12 +513,13 @@ spec:
               - pulsar-cluster
             labelSelectors:
               app: chao-test
+          mode: all
     - name: burst-11
       deadline: 10s
       templateType: NetworkChaos
       networkChaos:
         action: loss
-        direction: remote
+        direction: to
         loss:
           loss: '100'
           correlation: '100'
@@ -516,12 +536,13 @@ spec:
               - pulsar-cluster
             labelSelectors:
               app: chao-test
+          mode: all
     - name: gap-11
       deadline: 8s
       templateType: NetworkChaos
       networkChaos:
         action: loss
-        direction: remote
+        direction: to
         loss:
           loss: '0'
           correlation: '100'
@@ -538,12 +559,13 @@ spec:
               - pulsar-cluster
             labelSelectors:
               app: chao-test
+          mode: all
     - name: burst-12
       deadline: 10s
       templateType: NetworkChaos
       networkChaos:
         action: loss
-        direction: remote
+        direction: to
         loss:
           loss: '100'
           correlation: '100'
@@ -560,12 +582,13 @@ spec:
               - pulsar-cluster
             labelSelectors:
               app: chao-test
+          mode: all
     - name: gap-12
       deadline: 8s
       templateType: NetworkChaos
       networkChaos:
         action: loss
-        direction: remote
+        direction: to
         loss:
           loss: '0'
           correlation: '100'
@@ -582,12 +605,13 @@ spec:
               - pulsar-cluster
             labelSelectors:
               app: chao-test
+          mode: all
     - name: burst-13
       deadline: 10s
       templateType: NetworkChaos
       networkChaos:
         action: loss
-        direction: remote
+        direction: to
         loss:
           loss: '100'
           correlation: '100'
@@ -604,12 +628,13 @@ spec:
               - pulsar-cluster
             labelSelectors:
               app: chao-test
+          mode: all
     - name: gap-13
       deadline: 8s
       templateType: NetworkChaos
       networkChaos:
         action: loss
-        direction: remote
+        direction: to
         loss:
           loss: '0'
           correlation: '100'
@@ -626,12 +651,13 @@ spec:
               - pulsar-cluster
             labelSelectors:
               app: chao-test
+          mode: all
     - name: burst-14
       deadline: 10s
       templateType: NetworkChaos
       networkChaos:
         action: loss
-        direction: remote
+        direction: to
         loss:
           loss: '100'
           correlation: '100'
@@ -648,12 +674,13 @@ spec:
               - pulsar-cluster
             labelSelectors:
               app: chao-test
+          mode: all
     - name: gap-14
       deadline: 8s
       templateType: NetworkChaos
       networkChaos:
         action: loss
-        direction: remote
+        direction: to
         loss:
           loss: '0'
           correlation: '100'
@@ -670,12 +697,13 @@ spec:
               - pulsar-cluster
             labelSelectors:
               app: chao-test
+          mode: all
     - name: burst-15
       deadline: 10s
       templateType: NetworkChaos
       networkChaos:
         action: loss
-        direction: remote
+        direction: to
         loss:
           loss: '100'
           correlation: '100'
@@ -692,12 +720,13 @@ spec:
               - pulsar-cluster
             labelSelectors:
               app: chao-test
+          mode: all
     - name: gap-15
       deadline: 8s
       templateType: NetworkChaos
       networkChaos:
         action: loss
-        direction: remote
+        direction: to
         loss:
           loss: '0'
           correlation: '100'
@@ -714,12 +743,13 @@ spec:
               - pulsar-cluster
             labelSelectors:
               app: chao-test
+          mode: all
     - name: burst-16
       deadline: 10s
       templateType: NetworkChaos
       networkChaos:
         action: loss
-        direction: remote
+        direction: to
         loss:
           loss: '100'
           correlation: '100'
@@ -736,12 +766,13 @@ spec:
               - pulsar-cluster
             labelSelectors:
               app: chao-test
+          mode: all
     - name: gap-16
       deadline: 8s
       templateType: NetworkChaos
       networkChaos:
         action: loss
-        direction: remote
+        direction: to
         loss:
           loss: '0'
           correlation: '100'
@@ -758,12 +789,13 @@ spec:
               - pulsar-cluster
             labelSelectors:
               app: chao-test
+          mode: all
     - name: burst-17
       deadline: 10s
       templateType: NetworkChaos
       networkChaos:
         action: loss
-        direction: remote
+        direction: to
         loss:
           loss: '100'
           correlation: '100'
@@ -780,12 +812,13 @@ spec:
               - pulsar-cluster
             labelSelectors:
               app: chao-test
+          mode: all
     - name: gap-17
       deadline: 8s
       templateType: NetworkChaos
       networkChaos:
         action: loss
-        direction: remote
+        direction: to
         loss:
           loss: '0'
           correlation: '100'
@@ -802,12 +835,13 @@ spec:
               - pulsar-cluster
             labelSelectors:
               app: chao-test
+          mode: all
     - name: burst-18
       deadline: 10s
       templateType: NetworkChaos
       networkChaos:
         action: loss
-        direction: remote
+        direction: to
         loss:
           loss: '100'
           correlation: '100'
@@ -824,12 +858,13 @@ spec:
               - pulsar-cluster
             labelSelectors:
               app: chao-test
+          mode: all
     - name: gap-18
       deadline: 8s
       templateType: NetworkChaos
       networkChaos:
         action: loss
-        direction: remote
+        direction: to
         loss:
           loss: '0'
           correlation: '100'
@@ -846,12 +881,13 @@ spec:
               - pulsar-cluster
             labelSelectors:
               app: chao-test
+          mode: all
     - name: burst-19
       deadline: 10s
       templateType: NetworkChaos
       networkChaos:
         action: loss
-        direction: remote
+        direction: to
         loss:
           loss: '100'
           correlation: '100'
@@ -868,12 +904,13 @@ spec:
               - pulsar-cluster
             labelSelectors:
               app: chao-test
+          mode: all
     - name: gap-19
       deadline: 8s
       templateType: NetworkChaos
       networkChaos:
         action: loss
-        direction: remote
+        direction: to
         loss:
           loss: '0'
           correlation: '100'
@@ -890,12 +927,13 @@ spec:
               - pulsar-cluster
             labelSelectors:
               app: chao-test
+          mode: all
     - name: burst-20
       deadline: 10s
       templateType: NetworkChaos
       networkChaos:
         action: loss
-        direction: remote
+        direction: to
         loss:
           loss: '100'
           correlation: '100'
@@ -912,3 +950,4 @@ spec:
               - pulsar-cluster
             labelSelectors:
               app: chao-test
+          mode: all
