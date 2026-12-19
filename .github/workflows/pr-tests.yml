@@ -20,10 +20,16 @@ jobs:
     timeout-minutes: 15
     steps:
       - name: Warm up github.com connectivity
+        # ANY HTTP status code means the network path works - checkout uses
+        # authenticated git, so anonymous rate limits (403/429) are not fatal.
+        # Only a connection failure (code 000) is worth retrying.
         run: |
           for i in 1 2 3 4 5; do
-            curl -sSf -o /dev/null --connect-timeout 10 https://github.com && exit 0
-            echo "github.com unreachable (attempt $i), retrying in 15s"; sleep 15
+            code=$(curl -s -o /dev/null -w '%{http_code}' --connect-timeout 10 https://github.com || true)
+            if [ -n "$code" ] && [ "$code" != "000" ]; then
+              echo "github.com reachable (HTTP $code)"; exit 0
+            fi
+            echo "github.com unreachable (attempt $i, code=$code), retrying in 15s"; sleep 15
           done
           echo "still unreachable after 5 attempts; proceeding to checkout anyway"
 
@@ -115,10 +121,16 @@ jobs:
 
     steps:
       - name: Warm up github.com connectivity
+        # ANY HTTP status code means the network path works - checkout uses
+        # authenticated git, so anonymous rate limits (403/429) are not fatal.
+        # Only a connection failure (code 000) is worth retrying.
         run: |
           for i in 1 2 3 4 5; do
-            curl -sSf -o /dev/null --connect-timeout 10 https://github.com && exit 0
-            echo "github.com unreachable (attempt $i), retrying in 15s"; sleep 15
+            code=$(curl -s -o /dev/null -w '%{http_code}' --connect-timeout 10 https://github.com || true)
+            if [ -n "$code" ] && [ "$code" != "000" ]; then
+              echo "github.com reachable (HTTP $code)"; exit 0
+            fi
+            echo "github.com unreachable (attempt $i, code=$code), retrying in 15s"; sleep 15
           done
           echo "still unreachable after 5 attempts; proceeding to checkout anyway"
 
@@ -179,10 +191,16 @@ jobs:
 
     steps:
       - name: Warm up github.com connectivity
+        # ANY HTTP status code means the network path works - checkout uses
+        # authenticated git, so anonymous rate limits (403/429) are not fatal.
+        # Only a connection failure (code 000) is worth retrying.
         run: |
           for i in 1 2 3 4 5; do
-            curl -sSf -o /dev/null --connect-timeout 10 https://github.com && exit 0
-            echo "github.com unreachable (attempt $i), retrying in 15s"; sleep 15
+            code=$(curl -s -o /dev/null -w '%{http_code}' --connect-timeout 10 https://github.com || true)
+            if [ -n "$code" ] && [ "$code" != "000" ]; then
+              echo "github.com reachable (HTTP $code)"; exit 0
+            fi
+            echo "github.com unreachable (attempt $i, code=$code), retrying in 15s"; sleep 15
           done
           echo "still unreachable after 5 attempts; proceeding to checkout anyway"
 
@@ -293,10 +311,16 @@ jobs:
 
     steps:
       - name: Warm up github.com connectivity
+        # ANY HTTP status code means the network path works - checkout uses
+        # authenticated git, so anonymous rate limits (403/429) are not fatal.
+        # Only a connection failure (code 000) is worth retrying.
         run: |
           for i in 1 2 3 4 5; do
-            curl -sSf -o /dev/null --connect-timeout 10 https://github.com && exit 0
-            echo "github.com unreachable (attempt $i), retrying in 15s"; sleep 15
+            code=$(curl -s -o /dev/null -w '%{http_code}' --connect-timeout 10 https://github.com || true)
+            if [ -n "$code" ] && [ "$code" != "000" ]; then
+              echo "github.com reachable (HTTP $code)"; exit 0
+            fi
+            echo "github.com unreachable (attempt $i, code=$code), retrying in 15s"; sleep 15
           done
           echo "still unreachable after 5 attempts; proceeding to checkout anyway"
 
