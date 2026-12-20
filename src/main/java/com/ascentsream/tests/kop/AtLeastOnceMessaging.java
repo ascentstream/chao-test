@@ -16,6 +16,7 @@ package com.ascentsream.tests.kop;
 import static com.ascentsream.tests.kop.common.Constants.DATA_ROOT_PATH;
 import static com.ascentsream.tests.kop.common.KafkaClientUtils.getKafkaProducer;
 import com.ascentsream.tests.kop.common.ConsumerGroupsCli;
+import com.ascentsream.tests.kop.common.CompactionFodder;
 import com.ascentsream.tests.kop.common.DataUtil;
 import com.ascentsream.tests.kop.common.KafkaClientUtils;
 import com.ascentsream.tests.kop.common.PulsarClientUtils;
@@ -89,6 +90,9 @@ public class AtLeastOnceMessaging {
         KafkaProducer<String, Integer> producer = getKafkaProducer(bootstrapServers);
         ProducerTask producerTask = new ProducerTask(producer, topic, producerMessages, producerOffsetFile,
                 sendCount, sendQueue);
+        // compaction fodder (optional, -DCHAO_COMPACTION_FODDER=true): see CompactionFodder
+        CompactionFodder fodder = CompactionFodder.maybeStart(pulsarAdmin, bootstrapServers);
+
         Thread.sleep(5000);
         producerTask.start();
         consumerTask.start();
@@ -141,6 +145,9 @@ public class AtLeastOnceMessaging {
             PulsarClientUtils.printInternalStats(pulsarAdmin, topic);
             kafkaAdmin.deleteTopics(Collections.singleton(topic)).all();
             kafkaAdmin.close(Duration.ofMillis(10000));
+            if (fodder != null) {
+                fodder.close();
+            }
             pulsarAdmin.close();
         } catch (Exception e) {
             log.error("clean resource error, ", e);

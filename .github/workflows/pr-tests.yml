@@ -66,6 +66,7 @@ jobs:
       SEND_MSG_COUNT: 50000
       TOPIC_PARTITION: 10
       MAX_WAITING_TIME: 600
+      EXTRA_JVM_OPTS: ${{ matrix.test.extra-opts || '' }}
 
     strategy:
       # other jobs should run even if one test fails
@@ -74,31 +75,38 @@ jobs:
         test: [
           {
             name: "alo-normal",
-            chaos-mesh-config: "deploy/chaos-mesh/chaos-mesh-no-chaos.yaml"
+            chaos-mesh-config: "deploy/chaos-mesh/chaos-mesh-no-chaos.yaml",
+            extra-opts: "-DCHAO_COMPACTION_FODDER=true"
           },
           {
             name: "alo-chaos-pod",
-            chaos-mesh-config: "deploy/chaos-mesh/chaos-mesh-pod-chaos.yaml"
+            chaos-mesh-config: "deploy/chaos-mesh/chaos-mesh-pod-chaos.yaml",
+            extra-opts: "-DCHAO_COMPACTION_FODDER=true"
           },
           {
             name: "alo-chaos-network-partition",
-            chaos-mesh-config: "deploy/chaos-mesh/chaos-mesh-network-partition.yaml"
+            chaos-mesh-config: "deploy/chaos-mesh/chaos-mesh-network-partition.yaml",
+            extra-opts: "-DCHAO_COMPACTION_FODDER=true"
           },
           {
             name: "alo-chaos-network-delay",
-            chaos-mesh-config: "deploy/chaos-mesh/chaos-mesh-network-delay.yaml"
+            chaos-mesh-config: "deploy/chaos-mesh/chaos-mesh-network-delay.yaml",
+            extra-opts: "-DCHAO_COMPACTION_FODDER=true"
           },
           {
             name: "alo-chaos-network-loss",
-            chaos-mesh-config: "deploy/chaos-mesh/chaos-mesh-network-loss.yaml"
+            chaos-mesh-config: "deploy/chaos-mesh/chaos-mesh-network-loss.yaml",
+            extra-opts: "-DCHAO_COMPACTION_FODDER=true"
           },
           {
             name: "alo-chaos-network-corrupt",
-            chaos-mesh-config: "deploy/chaos-mesh/chaos-mesh-network-corrupt.yaml"
+            chaos-mesh-config: "deploy/chaos-mesh/chaos-mesh-network-corrupt.yaml",
+            extra-opts: "-DCHAO_COMPACTION_FODDER=true"
           },
           {
             name: "alo-chaos-network-bandwidth",
-            chaos-mesh-config: "deploy/chaos-mesh/chaos-mesh-network-bandwidth.yaml"
+            chaos-mesh-config: "deploy/chaos-mesh/chaos-mesh-network-bandwidth.yaml",
+            extra-opts: "-DCHAO_COMPACTION_FODDER=true"
           },
           #          chaos-io is not effective, comment it out temporarily
           #          {
@@ -111,11 +119,13 @@ jobs:
           #          },
           {
             name: "alo-chaos-stress",
-            chaos-mesh-config: "deploy/chaos-mesh/chaos-mesh-stress.yaml"
+            chaos-mesh-config: "deploy/chaos-mesh/chaos-mesh-stress.yaml",
+            extra-opts: "-DCHAO_COMPACTION_FODDER=true"
           },
           {
             name: "alo-chaos-mix",
-            chaos-mesh-config: "deploy/chaos-mesh/chaos-mesh-mix-chaos.yaml"
+            chaos-mesh-config: "deploy/chaos-mesh/chaos-mesh-mix-chaos.yaml",
+            extra-opts: "-DCHAO_COMPACTION_FODDER=true"
           }
         ]
 
@@ -177,6 +187,7 @@ jobs:
       TOPIC_PARTITION: 10
       MAX_WAITING_TIME: 600
       MAIN_CLASS: com.ascentsream.tests.kop.IdempotenceMessaging
+      EXTRA_JVM_OPTS: ${{ matrix.test.extra-opts || '' }}
 
     strategy:
       # other jobs should run even if one test fails
@@ -185,7 +196,8 @@ jobs:
         test: [
           {
             name: "idempotence-no-transaction",
-            chaos-mesh-config: "deploy/chaos-mesh/chaos-mesh-idem-network-delay.yaml"
+            chaos-mesh-config: "deploy/chaos-mesh/chaos-mesh-idem-network-delay.yaml",
+            extra-opts: "-DCHAO_COMPACTION_FODDER=true"
           }
         ]
 
@@ -261,39 +273,48 @@ jobs:
         test: [
           {
             name: "eo-normal",
-            chaos-mesh-config: "deploy/chaos-mesh/chaos-mesh-no-chaos.yaml"
+            chaos-mesh-config: "deploy/chaos-mesh/chaos-mesh-no-chaos.yaml",
+            extra-opts: "-DCHAO_COMPACTION_FODDER=true"
           },
           {
             name: "eo-chaos-pod",
-            chaos-mesh-config: "deploy/chaos-mesh/chaos-mesh-pod-chaos.yaml"
+            chaos-mesh-config: "deploy/chaos-mesh/chaos-mesh-pod-chaos.yaml",
+            extra-opts: "-DCHAO_COMPACTION_FODDER=true"
           },
           {
             name: "eo-chaos-network-delay",
-            chaos-mesh-config: "deploy/chaos-mesh/chaos-mesh-network-delay.yaml"
+            chaos-mesh-config: "deploy/chaos-mesh/chaos-mesh-network-delay.yaml",
+            extra-opts: "-DCHAO_COMPACTION_FODDER=true"
           },
           {
             name: "eo-chaos-network-loss",
-            chaos-mesh-config: "deploy/chaos-mesh/chaos-mesh-network-loss.yaml"
+            chaos-mesh-config: "deploy/chaos-mesh/chaos-mesh-network-loss.yaml",
+            extra-opts: "-DCHAO_COMPACTION_FODDER=true"
           },
           {
             name: "eo-chaos-network-corrupt",
-            chaos-mesh-config: "deploy/chaos-mesh/chaos-mesh-network-corrupt.yaml"
+            chaos-mesh-config: "deploy/chaos-mesh/chaos-mesh-network-corrupt.yaml",
+            extra-opts: "-DCHAO_COMPACTION_FODDER=true"
           },
           {
             name: "eo-chaos-network-bandwidth",
-            chaos-mesh-config: "deploy/chaos-mesh/chaos-mesh-network-bandwidth.yaml"
+            chaos-mesh-config: "deploy/chaos-mesh/chaos-mesh-network-bandwidth.yaml",
+            extra-opts: "-DCHAO_COMPACTION_FODDER=true"
           },
           {
             name: "eo-chaos-network-partition",
-            chaos-mesh-config: "deploy/chaos-mesh/chaos-mesh-network-partition.yaml"
+            chaos-mesh-config: "deploy/chaos-mesh/chaos-mesh-network-partition.yaml",
+            extra-opts: "-DCHAO_COMPACTION_FODDER=true"
           },
           {
             name: "eo-chaos-stress",
-            chaos-mesh-config: "deploy/chaos-mesh/chaos-mesh-stress.yaml"
+            chaos-mesh-config: "deploy/chaos-mesh/chaos-mesh-stress.yaml",
+            extra-opts: "-DCHAO_COMPACTION_FODDER=true"
           },
           {
             name: "eo-chaos-mix",
-            chaos-mesh-config: "deploy/chaos-mesh/chaos-mesh-mix-chaos.yaml"
+            chaos-mesh-config: "deploy/chaos-mesh/chaos-mesh-mix-chaos.yaml",
+            extra-opts: "-DCHAO_COMPACTION_FODDER=true"
           },
           {
             # bookie-kill ladder with INFINITE retention: KoP data topics carry no

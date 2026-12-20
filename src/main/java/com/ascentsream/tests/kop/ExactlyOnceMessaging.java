@@ -14,6 +14,7 @@
 package com.ascentsream.tests.kop;
 
 import static com.ascentsream.tests.kop.common.Constants.DATA_ROOT_PATH;
+import com.ascentsream.tests.kop.common.CompactionFodder;
 import com.ascentsream.tests.kop.common.ConsumerGroupsCli;
 import com.ascentsream.tests.kop.common.DataUtil;
 import com.ascentsream.tests.kop.common.KafkaClientUtils;
@@ -158,54 +159,8 @@ public class ExactlyOnceMessaging {
         // live data. That gives minor compaction partially-dead logs to relocate -
         // the only way the index-driven compaction path (asp/bookkeeper 50d3888)
         // ever executes. The EOS topics keep infinite retention: untouched.
-        AtomicBoolean fodderRunning = new AtomicBoolean(false);
-        Thread fodderThread = null;
-        org.apache.kafka.clients.producer.KafkaProducer<String, Integer> fodderProducer = null;
-        if (Boolean.parseBoolean(System.getProperty("CHAO_COMPACTION_FODDER", "false"))) {
-            final String fodderTopic = "compaction-fodder";
-            try {
-                try {
-                    pulsarAdmin.topics().createPartitionedTopic(fodderTopic, 4);
-                } catch (Exception alreadyExists) {
-                    log.info("fodder topic {} already exists", fodderTopic);
-                }
-                pulsarAdmin.topicPolicies().setRetention(fodderTopic, new RetentionPolicies(1, -1));
-                fodderProducer = KafkaClientUtils.getKafkaProducer(bootstrapServers);
-                final org.apache.kafka.clients.producer.KafkaProducer<String, Integer> fp = fodderProducer;
-                fodderRunning.set(true);
-                final AtomicBoolean runningRef = fodderRunning;
-                fodderThread = new Thread(() -> {
-                    int v = 0;
-                    int sent = 0;
-                    while (runningRef.get()) {
-                        try {
-                            // 4 rotating keys -> spread over 4 partitions; ~50 small
-                            // records/s interleaves fodder entries across the shared
-                            // entry logs rolled at 64KB
-                            fp.send(new org.apache.kafka.clients.producer.ProducerRecord<>(
-                                    fodderTopic, "fodder-" + (v % 4), v++));
-                            sent++;
-                        } catch (Throwable ignore) {
-                            // fire-and-forget: chaos may break the producer briefly,
-                            // fodder completeness is irrelevant by design
-                        }
-                        try {
-                            Thread.sleep(20);
-                        } catch (InterruptedException e) {
-                            Thread.currentThread().interrupt();
-                            break;
-                        }
-                    }
-                    log.info("compaction fodder writer stopped after {} records", sent);
-                }, "compaction-fodder-writer");
-                fodderThread.setDaemon(true);
-                fodderThread.start();
-                log.info("compaction fodder enabled: topic={} retention=1min", fodderTopic);
-            } catch (Exception e) {
-                log.warn("compaction fodder setup failed (non-fatal): {}", e.getMessage());
-                fodderRunning.set(false);
-            }
-        }
+        // compaction fodder (optional, -DCHAO_COMPACTION_FODDER=true): see CompactionFodder
+        CompactionFodder fodder = CompactionFodder.maybeStart(pulsarAdmin, bootstrapServers);
         Thread.sleep(5000);
         producerTask.start();
         consumerTask.start();
@@ -334,16 +289,8 @@ public class ExactlyOnceMessaging {
             checkSuc = false;
         }
         // stop the compaction fodder writer before cleanup
-        if (fodderThread != null) {
-            fodderRunning.set(false);
-            try {
-                fodderThread.join(5000);
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-            }
-            if (fodderProducer != null) {
-                fodderProducer.close(Duration.ofMillis(3000));
-            }
+        if (fodder != null) {
+            fodder.close();
         }
         try {
             for (String topic : topics) {
