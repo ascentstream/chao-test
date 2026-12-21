@@ -63,7 +63,8 @@ jobs:
       REGISTRY_USERNAME: ${{ secrets.ASCENTSTREAM_DOCKER_USERNAME }}
       REGISTRY_PASSWORD: ${{ secrets.ASCENTSTREAM_DOCKER_PASSWORD }}
       KAFKA_BOOTSTRAP_SERVERS: pulsar-asp-broker-headless:9092
-      SEND_MSG_COUNT: 50000
+      # 50000 unless the entry needs a longer test to cover its chaos program
+      SEND_MSG_COUNT: ${{ matrix.test.send-msg-count || 50000 }}
       TOPIC_PARTITION: 10
       MAX_WAITING_TIME: 600
       # several test iterations per deployed cluster (scripts/run-iterations.sh)
@@ -103,7 +104,8 @@ jobs:
           {
             name: "alo-chaos-network-bandwidth",
             chaos-mesh-config: "deploy/chaos-mesh/chaos-mesh-network-bandwidth.yaml",
-            extra-opts: "-DCHAO_COMPACTION_FODDER=true"
+            extra-opts: "-DCHAO_COMPACTION_FODDER=true",
+            send-msg-count: 80000
           },
           #          chaos-io is not effective, comment it out temporarily
           #          {
@@ -117,7 +119,8 @@ jobs:
           {
             name: "alo-chaos-stress",
             chaos-mesh-config: "deploy/chaos-mesh/chaos-mesh-stress.yaml",
-            extra-opts: "-DCHAO_COMPACTION_FODDER=true"
+            extra-opts: "-DCHAO_COMPACTION_FODDER=true",
+            send-msg-count: 60000
           },
           {
             name: "alo-chaos-mix",
@@ -387,7 +390,7 @@ jobs:
       REGISTRY_USERNAME: ${{ secrets.ASCENTSTREAM_DOCKER_USERNAME }}
       REGISTRY_PASSWORD: ${{ secrets.ASCENTSTREAM_DOCKER_PASSWORD }}
       KAFKA_BOOTSTRAP_SERVERS: pulsar-asp-broker-headless:9092
-      SEND_MSG_COUNT: 1000
+      SEND_MSG_COUNT: ${{ matrix.test.send-msg-count || 1000 }}
       TOPIC: transaction-1,transaction-2
       TOPIC_PARTITION: 10
       MAX_WAITING_TIME: 600
@@ -402,7 +405,8 @@ jobs:
         test: [
           {
             name: "eo-chaos-netloss-burst",
-            chaos-mesh-config: "deploy/chaos-mesh/chaos-mesh-netloss-burst.yaml"
+            chaos-mesh-config: "deploy/chaos-mesh/chaos-mesh-netloss-burst.yaml",
+            send-msg-count: 2000
           }
         ]
 
