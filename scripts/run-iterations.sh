@@ -62,8 +62,10 @@ cleanup_after_iteration() {
   echo "chaos objects left after cleanup: $left"
   kubectl -n "$APP_NS" delete pod chao-test --ignore-not-found --wait=true --timeout=120s
 
+  # !job-name: the platform's init Jobs (e.g. bookie-bk-init) leave a Completed
+  # pod behind that carries the cluster label but is never Ready.
   echo "waiting up to 300s for the platform pods to be Ready again"
-  if ! kubectl -n "$APP_NS" wait pod -l cluster=pulsar-asp \
+  if ! kubectl -n "$APP_NS" wait pod -l 'cluster=pulsar-asp,!job-name' \
       --for=condition=Ready --timeout=300s; then
     echo "ERROR: the platform did not recover after iteration $failed_iteration"
     kubectl -n "$APP_NS" get pods
