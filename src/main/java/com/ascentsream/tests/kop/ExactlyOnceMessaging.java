@@ -18,6 +18,7 @@ import com.ascentsream.tests.kop.common.CompactionFodder;
 import com.ascentsream.tests.kop.common.ConsumerGroupsCli;
 import com.ascentsream.tests.kop.common.DataUtil;
 import com.ascentsream.tests.kop.common.KafkaClientUtils;
+import com.ascentsream.tests.kop.common.TopicReset;
 import com.ascentsream.tests.kop.common.PulsarClientUtils;
 import com.ascentsream.tests.kop.task.ConsumerTask;
 import com.ascentsream.tests.kop.task.ProducerTransactionTask;
@@ -25,7 +26,6 @@ import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Paths;
 import java.time.Duration;
-import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -96,23 +96,9 @@ public class ExactlyOnceMessaging {
         int startValue = 0;
         for (int i = 0; i < topics.length; i++) {
             String topic = topics[i];
-            if (kafkaAdmin.listTopics().names().get().contains(topic)) {
-                kafkaAdmin.deleteTopics(Collections.singleton(topic)).all().get();
-                Thread.sleep(3000);
-            }
-            boolean topicCreated = false;
-            for (int attempt = 1; attempt <= 30 && !topicCreated; attempt++) {
-                try {
-                    pulsarAdmin.topics().createPartitionedTopic(topic, partitionNum);
-                    topicCreated = true;
-                } catch (Exception e) {
-                    log.warn("create topic {} attempt {}/30 failed: {}", topic, attempt, e.getMessage());
-                    Thread.sleep(1000);
-                }
-            }
-            if (!topicCreated) {
-                throw new IOException("failed to create topic " + topic + " after 30 attempts, abort test");
-            }
+            // a topic left behind by an earlier iteration is deleted first; a create that
+            // lands while that deletion is still settling is retried
+            TopicReset.recreate(TopicReset.viaKafkaAndPulsarAdmin(kafkaAdmin, pulsarAdmin), topic, partitionNum);
             boolean retentionSet = false;
             for (int attempt = 1; attempt <= 3 && !retentionSet; attempt++) {
                 try {

@@ -17,6 +17,7 @@ import static com.ascentsream.tests.kop.common.Constants.DATA_ROOT_PATH;
 import static com.ascentsream.tests.kop.common.KafkaClientUtils.getKafkaProducer;
 import com.ascentsream.tests.kop.common.ConsumerGroupsCli;
 import com.ascentsream.tests.kop.common.CompactionFodder;
+import com.ascentsream.tests.kop.common.TopicReset;
 import com.ascentsream.tests.kop.common.DataUtil;
 import com.ascentsream.tests.kop.common.KafkaClientUtils;
 import com.ascentsream.tests.kop.common.PulsarClientUtils;
@@ -65,10 +66,6 @@ public class AtLeastOnceMessaging {
         List<String> producerMessages = DataUtil.readToListFromFile(originMsgFile, true);
         AdminClient kafkaAdmin = KafkaClientUtils.createKafkaAdmin(bootstrapServers);
 
-        if (kafkaAdmin.listTopics().names().get().contains(topic)) {
-            kafkaAdmin.deleteTopics(Collections.singleton(topic)).all().get();
-            Thread.sleep(3000);
-        }
         NewTopic newTopic = new NewTopic(topic, partitionNum, (short) 2);
         Map<String, String> topicConfig = new HashMap<>();
         topicConfig.put(TopicConfig.RETENTION_MS_CONFIG, String.valueOf(10 * 60 * 1000L));
@@ -76,11 +73,14 @@ public class AtLeastOnceMessaging {
         PulsarAdmin pulsarAdmin = PulsarClientUtils.createPulsarAdmin(pulsarWebUrl);
 //        kafkaAdmin.createTopics(
 //                Collections.singleton(new NewTopic(topic, partitionNum, (short) 2))).all().get();
+        // A topic left behind by an earlier iteration is deleted first. The create is
+        // retried while that deletion settles and aborts the run if it never succeeds:
+        // running against a half-deleted topic would make the verdict meaningless.
+        TopicReset.recreate(TopicReset.viaKafkaAndPulsarAdmin(kafkaAdmin, pulsarAdmin), topic, partitionNum);
         try {
-            pulsarAdmin.topics().createPartitionedTopic(topic, partitionNum);
             pulsarAdmin.topicPolicies().setRetention(topic, new RetentionPolicies(-1, -1));
         } catch (Exception e) {
-            log.error("createPartitionedTopic error : ", e);
+            log.error("setRetention error : ", e);
         }
 
         AtomicInteger sendCount = new AtomicInteger();
