@@ -453,7 +453,10 @@ jobs:
   # so no job has to queue behind a second wave.
   baseline:
     needs: build
-    if: ${{ github.run_attempt % 10 == 1 }}
+    # "every 10th attempt" spelled without a modulo operator, which the
+    # expression language does not have: true for attempts 1, 11, 21, 31, 41
+    # (a run accepts at most 50 attempts).
+    if: ${{ contains(',1,11,21,31,41,', format(',{0},', github.run_attempt)) }}
     runs-on: ubuntu-latest
     timeout-minutes: 45
     env:
