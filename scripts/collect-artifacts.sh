@@ -46,15 +46,18 @@ while IFS= read -r pod; do
   pod_name=${pod#pod/}
   roster="$CURRENT_DIR/artifacts/pulsar/${pod_name}-kop-roster.txt"
   {
-    echo "== kop roster history ($pod_name) =="
-    # file log inside the pod first: it covers the whole life of the pod
+    # every rotation of the file log, oldest first: a busy broker rolls the
+    # file mid-run and the startup rebuild would otherwise be lost. Lines are
+    # self-sorting (they start with their timestamp) and deduplicated, so the
+    # kubelet stdout fallback can add nothing but coverage.
     kubectl -n "$NAMESPACE" exec "$pod_name" -- sh -c \
-      'grep -h "Refresh kop brokers new cache" /pulsar/logs/pulsar-broker.log 2>/dev/null' \
-      2>/dev/null || true
+      'for f in /pulsar/logs/pulsar-broker.log*; do
+         case "$f" in *.gz) zcat "$f" 2>/dev/null ;; *) cat "$f" 2>/dev/null ;; esac
+       done' 2>/dev/null || true
     # kubelet stdout as a fallback (rotated at ~10MB, so possibly partial)
-    kubectl -n "$NAMESPACE" logs "$pod_name" --tail=200000 2>/dev/null \
-      | grep -F "Refresh kop brokers new cache" || true
-  } > "$roster" 2>&1
+    kubectl -n "$NAMESPACE" logs "$pod_name" --tail=200000 2>/dev/null || true
+  } | grep -F "Refresh kop brokers new cache" | sort -u > "$roster"
+  { echo "== kop roster history ($pod_name) =="; cat "$roster"; } > "$roster.new" && mv "$roster.new" "$roster"
   echo "  kop roster rebuilds ($pod_name): $(grep -c "Refresh kop brokers" "$roster" || true)"
 done < <(kubectl -n "$NAMESPACE" get pods \
     -l "cluster=pulsar-asp,component=broker,!job-name" -o name 2>/dev/null)

@@ -71,7 +71,27 @@ cleanup_after_iteration() {
     kubectl -n "$APP_NS" get pods
     return 1
   fi
+  check_zookeeper_reachability "$failed_iteration" || return 1
   sleep 15
+}
+
+# A broker that can no longer reach ZooKeeper still passes the readiness probe
+# and keeps serving from memory, but it is not registered any more: every later
+# iteration would silently run against a cluster the scenario does not
+# describe. Seen with a network partition whose rules outlived the chaos.
+check_zookeeper_reachability() {
+  local pod pods
+  pods=$(kubectl -n "$APP_NS" get pods -l 'cluster=pulsar-asp,component=broker,!job-name' -o name)
+  for pod in $pods; do
+    pod=${pod#pod/}
+    # three short attempts: a broker that is still reconnecting needs a moment
+    if ! kubectl -n "$APP_NS" exec "$pod" -- bash -c \
+        'for i in 1 2 3; do timeout 3 bash -c "echo > /dev/tcp/pulsar-asp-zookeeper/2181" 2>/dev/null && exit 0; sleep 2; done; exit 1' \
+        >/dev/null 2>&1; then
+      echo "ERROR: $pod cannot open a TCP connection to ZooKeeper (pulsar-asp-zookeeper:2181) after iteration $1"
+      return 1
+    fi
+  done
 }
 
 VERDICTS=()
@@ -79,7 +99,7 @@ for i in $(seq 1 "$ITERATIONS"); do
   if [ "$i" -gt 1 ]; then
     echo "=== iteration $i/$ITERATIONS: cleaning up after iteration $((i - 1)) ($(date -u +%H:%M:%SZ)) ==="
     if ! cleanup_after_iteration "$((i - 1))"; then
-      echo "iteration-summary: ${VERDICTS[*]} iter-$i=not-run (cluster did not recover)"
+      echo "iteration-summary: ${VERDICTS[*]} iter-$i=not-run (cleanup failed, see the ERROR line above)"
       exit 2
     fi
   fi

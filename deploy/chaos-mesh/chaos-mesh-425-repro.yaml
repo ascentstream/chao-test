@@ -1,6 +1,22 @@
 # #425 targeted repro: a broker restart whose re-registration the surviving
 # broker never sees.
 #
+# STATUS (2026-12-21): does NOT reproduce #425 yet. Kept for on-demand runs
+# only (workflow job `manual-425`), not in the sampling cycle. What the first
+# run of the timing below showed:
+#   - the survivor processed the deletion 6s after the kill and saw broker-0
+#     registered again 2s later. No second-granular schedule gets the
+#     isolation into that gap.
+#   - the partition was not recovered: 2 of the 3 chaos objects were still
+#     there a minute after the workflow had been deleted, and the survivor
+#     never re-registered with ZooKeeper afterwards (a broker without
+#     ZooKeeper still serves, so the iterations stayed green).
+#   - those leftovers kept the finished workflow nodes alive, and the next
+#     iterations' workflows did not run their kill step at all.
+# A deterministic reproduction belongs at the unit level in asp-kop (a fake
+# metadata store delivering the deletion notification, then a session
+# Reconnected event with no ChildrenChanged).
+#
 # Mechanism (issue ascentstream/asp-kop#425, live-captured in chao-test big
 # loop c25, 2026-12-20): KoP keeps its broker roster - the `brokers` list of
 # every METADATA response - in a cache that is only rebuilt on a child-change
