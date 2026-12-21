@@ -14,22 +14,33 @@
 # from its brokers list; Kafka clients treat those partitions as leaderless
 # and a producer wedges for good.
 #
-# Three steps make each condition deterministic instead of relying on
-# timeouts:
-#   T0       kill broker-0. The survivor is still connected to ZooKeeper and
-#            processes the deletion (its roster shrinks to itself).
-#   T0+6s    fail every ZooKeeper container for 5s. This tears the survivor's
-#            ZooKeeper connections down for sure: a network partition alone
-#            would leave its TCP connection in place, and the missed event
-#            would simply be retransmitted once the partition lifts. When the
-#            servers come back they restore the sessions with a fresh 30s
-#            timeout (metadataStoreSessionTimeoutMillis), which leaves room
-#            for the isolation below without the survivor's session expiring
-#            - an expired session would delete and re-create the survivor's
-#            own znode, a child change that heals the roster.
-#   T0+11s   cut broker-1 off from ZooKeeper for 28s. broker-0 is untouched,
-#            reconnects as soon as ZooKeeper is back and re-registers inside
-#            this window; the survivor reconnects only at T0+39s.
+# Measured on this cluster (first attempt at the scenario, 2026-12-21):
+#   kill -> survivor has processed the deletion   ~6s
+#   kill -> broker-0 is registered again         ~12s
+#   ZooKeeper session timeout 30s (metadataStoreSessionTimeoutMillis), so the
+#   client tears a silent connection down 20s after its last packet.
+#
+# The window in which the survivor must be cut off is therefore only a few
+# seconds wide, and every step below is sized from those numbers:
+#   T0       kill broker-0. The survivor is still connected and processes the
+#            deletion (its roster shrinks to itself).
+#   T0+8s    cut broker-1 off from ZooKeeper for 24s. broker-0 registers at
+#            about T0+12s, inside the window. 20s without a packet from the
+#            server (about T0+28s) make the survivor tear the connection down
+#            itself, so the missed event is discarded with the old socket.
+#   T0+32s   the partition lifts; the survivor reconnects with the session it
+#            still has - it expires at T0+38s - and re-arms the watch without
+#            a replay.
+#
+# An earlier version of this scenario first failed every ZooKeeper container
+# to force the teardown. It is deliberately gone: restarting ZooKeeper delays
+# nothing but trouble. Sessions only get their fresh 30s when the servers come
+# back, which left a few seconds before expiry, and the partition's rules were
+# injected into ZooKeeper pods whose containers were being swapped by the
+# failure: the cleanup could not find the containers it had recorded and the
+# survivor stayed cut off from ZooKeeper for the rest of the run (its session
+# expired, it kept serving as a broker unknown to ZooKeeper, and the producer
+# wedged on coordinator lookups - a different failure from the one wanted).
 #
 # A HIT wedges the exactly-once producer - its METADATA keeps coming from the
 # only broker it still knows, the stale survivor - and the iteration turns
@@ -47,10 +58,11 @@ spec:
       children:
         - kill-broker-0
         - settle-after-kill
-        - zk-outage
         - isolate-survivor
+    # A Serial step occupies its whole deadline even when the action itself is
+    # instantaneous, so the deadlines here ARE the schedule.
     - name: kill-broker-0
-      deadline: 10s
+      deadline: 3s
       templateType: PodChaos
       podChaos:
         action: pod-kill
@@ -63,9 +75,9 @@ spec:
             cluster: pulsar-asp
             component: broker
             statefulset.kubernetes.io/pod-name: pulsar-asp-broker-0
-    # time for the survivor to process the deletion before ZooKeeper goes away
+    # time for the survivor to process the deletion before it is cut off
     - name: settle-after-kill
-      deadline: 6s
+      deadline: 5s
       templateType: NetworkChaos
       networkChaos:
         action: loss
@@ -80,20 +92,10 @@ spec:
           labelSelectors:
             cluster: pulsar-asp
             component: broker
-    - name: zk-outage
-      deadline: 5s
-      templateType: PodChaos
-      podChaos:
-        action: pod-failure
-        mode: all
-        selector:
-          namespaces:
-            - pulsar-cluster
-          labelSelectors:
-            cluster: pulsar-asp
-            component: zookeeper
+    # `both`: the survivor must not receive the re-registration either, so the
+    # ZooKeeper -> broker-1 direction has to be cut as well.
     - name: isolate-survivor
-      deadline: 28s
+      deadline: 24s
       templateType: NetworkChaos
       networkChaos:
         action: partition

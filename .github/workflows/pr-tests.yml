@@ -9,9 +9,13 @@ on:
     branches:
       - main
       - branch-*
+  # A manual run (`gh workflow run pr-tests.yml --ref <branch>`) takes only the
+  # `manual-425` lane; the event name in the concurrency group keeps it from
+  # cancelling a sampling run of the same branch, and vice versa.
+  workflow_dispatch:
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ github.event_name }}
   cancel-in-progress: true
 
 jobs:
@@ -55,6 +59,7 @@ jobs:
 
   alo-chao:
     needs: build
+    if: ${{ github.event_name != 'workflow_dispatch' }}
     runs-on: ubuntu-latest
     timeout-minutes: 60
     env:
@@ -176,6 +181,7 @@ jobs:
           path: artifacts-${{ matrix.test.name }}.zip
   idempotence-chao:
     needs: build
+    if: ${{ github.event_name != 'workflow_dispatch' }}
     runs-on: ubuntu-latest
     timeout-minutes: 60
     env:
@@ -252,6 +258,7 @@ jobs:
 
   eo-chao:
     needs: build
+    if: ${{ github.event_name != 'workflow_dispatch' }}
     runs-on: ubuntu-latest
     timeout-minutes: 60
     env:
@@ -376,19 +383,17 @@ jobs:
         with:
           name: artifacts-${{ matrix.test.name }}
           path: artifacts-${{ matrix.test.name }}.zip
-  # Targeted repros for the open asp-kop issues. Kept as its own job so the
-  # generic scenarios stay untouched. Each entry may carry its own message
-  # count: a chaos program only counts when the test is still running, and the
-  # generic 1000 msgs/topic (about 110 s of test) does not last long enough for
-  # the burst program below.
+  # Targeted repros for the open asp-kop issues that belong in the sampling
+  # cycle, i.e. whose green runs are real samples. Kept as its own job so the
+  # generic scenarios stay untouched. An entry may carry its own message
+  # count: a chaos program only counts while the test is still running, and
+  # the generic 1000 msgs/topic (about 110 s of test) does not last long enough
+  # for the burst program below.
   #   - #424: short broker->client loss bursts manufacturing the "append lands,
   #     ack lost, abort, next produce collides" recipe.
-  #   - #425: a broker restart whose re-registration the surviving broker
-  #     misses. A HIT turns the iteration red (the producer wedges on the stale
-  #     roster), a MISS is green; <pod>-kop-roster.txt in the artifacts holds
-  #     the roster history of both brokers.
   eo-targeted-repro:
     needs: build
+    if: ${{ github.event_name != 'workflow_dispatch' }}
     runs-on: ubuntu-latest
     timeout-minutes: 60
     env:
@@ -416,7 +421,82 @@ jobs:
             # 10 bursts x 18 s = 172 s of chaos: 2000 msgs/topic keep the test
             # running for about 190 s after the chaos starts
             send-msg-count: 2000
-          },
+          }
+        ]
+
+    steps:
+      - name: Warm up github.com connectivity
+        run: |
+          for i in 1 2 3 4 5; do
+            code=$(curl -s -o /dev/null -w '%{http_code}' --connect-timeout 10 https://github.com || true)
+            if [ -n "$code" ] && [ "$code" != "000" ]; then
+              echo "github.com reachable (HTTP $code)"; exit 0
+            fi
+            echo "github.com unreachable (attempt $i, code=$code), retrying in 15s"; sleep 15
+          done
+          echo "still unreachable after 5 attempts; proceeding to checkout anyway"
+
+      - name: Checkout chao-test codebase
+        uses: actions/checkout@v4
+
+      - name: Download chao-test image
+        uses: actions/download-artifact@v4
+        with:
+          name: chao-test-image
+          path: /tmp
+      - uses: ./.github/actions/run-chaos-test
+        with:
+          test-name: ${{ matrix.test.name }}
+          chaos-mesh-config: ${{ matrix.test.chaos-mesh-config }}
+          repo-path: ${{ env.REPO_PATH }}
+          iterations: ${{ env.ITERATIONS }}
+
+      - name: package reports
+        if: always()
+        env:
+          ARTIFACT_MODE: ${{ job.status == 'success' && 'slim' || 'full' }}
+        run: ${{ env.REPO_PATH }}/scripts/collect-artifacts.sh "${{ matrix.test.name }}"
+
+      - uses: actions/upload-artifact@v4
+        name: upload reports
+        if: always()
+        with:
+          name: artifacts-${{ matrix.test.name }}
+          path: artifacts-${{ matrix.test.name }}.zip
+
+  # The #425 repro runs on demand only, never in the sampling cycle: a HIT
+  # turns the iteration red by design, so a reliably hitting repro would fail
+  # every cycle and archive a full forensic bundle each time.
+  #   Start it with: gh workflow run pr-tests.yml --ref <branch>
+  #   #425: a broker restart whose re-registration the surviving broker misses.
+  #   The timing lives in deploy/chaos-mesh/chaos-mesh-425-repro.yaml. A HIT
+  #   wedges the exactly-once producer on the stale roster (red), a MISS is
+  #   green; <pod>-kop-roster.txt in the artifacts holds the roster history of
+  #   both brokers, which tells the two apart.
+  manual-425:
+    needs: build
+    if: ${{ github.event_name == 'workflow_dispatch' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      REPO_PATH: ${{ github.workspace }}
+      AS_PLATFORM_IMAGE_TAG: chao-test-latest
+      REGISTRY_USERNAME: ${{ secrets.ASCENTSTREAM_DOCKER_USERNAME }}
+      REGISTRY_PASSWORD: ${{ secrets.ASCENTSTREAM_DOCKER_PASSWORD }}
+      KAFKA_BOOTSTRAP_SERVERS: pulsar-asp-broker-headless:9092
+      SEND_MSG_COUNT: ${{ matrix.test.send-msg-count || 1000 }}
+      TOPIC: transaction-1,transaction-2
+      TOPIC_PARTITION: 10
+      MAX_WAITING_TIME: 600
+      # several test iterations per deployed cluster (scripts/run-iterations.sh)
+      ITERATIONS: 3
+      MAIN_CLASS: com.ascentsream.tests.kop.ExactlyOnceMessaging
+      EXTRA_JVM_OPTS: ${{ matrix.test.extra-opts || '' }}
+
+    strategy:
+      fail-fast: false
+      matrix:
+        test: [
           {
             name: "eo-425-repro",
             chaos-mesh-config: "deploy/chaos-mesh/chaos-mesh-425-repro.yaml"
@@ -473,7 +553,7 @@ jobs:
     # "every 10th attempt" spelled without a modulo operator, which the
     # expression language does not have: true for attempts 1, 11, 21, 31, 41
     # (a run accepts at most 50 attempts).
-    if: ${{ contains(',1,11,21,31,41,', format(',{0},', github.run_attempt)) }}
+    if: ${{ github.event_name != 'workflow_dispatch' && contains(',1,11,21,31,41,', format(',{0},', github.run_attempt)) }}
     runs-on: ubuntu-latest
     timeout-minutes: 45
     env:
