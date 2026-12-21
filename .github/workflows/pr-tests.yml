@@ -56,7 +56,7 @@ jobs:
   alo-chao:
     needs: build
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 60
     env:
       REPO_PATH: ${{ github.workspace }}
       AS_PLATFORM_IMAGE_TAG: chao-test-latest
@@ -66,6 +66,8 @@ jobs:
       SEND_MSG_COUNT: 50000
       TOPIC_PARTITION: 10
       MAX_WAITING_TIME: 600
+      # several test iterations per deployed cluster (scripts/run-iterations.sh)
+      ITERATIONS: 3
       EXTRA_JVM_OPTS: ${{ matrix.test.extra-opts || '' }}
 
     strategy:
@@ -73,11 +75,6 @@ jobs:
       fail-fast: false
       matrix:
         test: [
-          {
-            name: "alo-normal",
-            chaos-mesh-config: "deploy/chaos-mesh/chaos-mesh-no-chaos.yaml",
-            extra-opts: "-DCHAO_COMPACTION_FODDER=true"
-          },
           {
             name: "alo-chaos-pod",
             chaos-mesh-config: "deploy/chaos-mesh/chaos-mesh-pod-chaos.yaml",
@@ -157,6 +154,7 @@ jobs:
           test-name: ${{ matrix.test.name }}
           chaos-mesh-config: ${{ matrix.test.chaos-mesh-config }}
           repo-path: ${{ env.REPO_PATH }}
+          iterations: ${{ env.ITERATIONS }}
 
       # always collect: green runs upload the slim set (chao-test log + CSVs +
       # redelivery report, a few hundred KB) so every run stays reviewable;
@@ -176,7 +174,7 @@ jobs:
   idempotence-chao:
     needs: build
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 60
     env:
       REPO_PATH: ${{ github.workspace }}
       AS_PLATFORM_IMAGE_TAG: chao-test-latest
@@ -186,6 +184,8 @@ jobs:
       SEND_MSG_COUNT: 50000
       TOPIC_PARTITION: 10
       MAX_WAITING_TIME: 600
+      # several test iterations per deployed cluster (scripts/run-iterations.sh)
+      ITERATIONS: 3
       MAIN_CLASS: com.ascentsream.tests.kop.IdempotenceMessaging
       EXTRA_JVM_OPTS: ${{ matrix.test.extra-opts || '' }}
 
@@ -229,6 +229,7 @@ jobs:
           test-name: ${{ matrix.test.name }}
           chaos-mesh-config: ${{ matrix.test.chaos-mesh-config }}
           repo-path: ${{ env.REPO_PATH }}
+          iterations: ${{ env.ITERATIONS }}
 
       # always collect: green runs upload the slim set (chao-test log + CSVs +
       # redelivery report, a few hundred KB) so every run stays reviewable;
@@ -249,7 +250,7 @@ jobs:
   eo-chao:
     needs: build
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 60
     env:
       REPO_PATH: ${{ github.workspace }}
       AS_PLATFORM_IMAGE_TAG: chao-test-latest
@@ -260,6 +261,8 @@ jobs:
       TOPIC: transaction-1,transaction-2
       TOPIC_PARTITION: 10
       MAX_WAITING_TIME: 600
+      # several test iterations per deployed cluster (scripts/run-iterations.sh)
+      ITERATIONS: 3
       MAIN_CLASS: com.ascentsream.tests.kop.ExactlyOnceMessaging
       # per-matrix-entry JVM system properties for discriminating experiments
       # (job-level env supports the matrix context; composite-action steps do
@@ -271,11 +274,6 @@ jobs:
       fail-fast: false
       matrix:
         test: [
-          {
-            name: "eo-normal",
-            chaos-mesh-config: "deploy/chaos-mesh/chaos-mesh-no-chaos.yaml",
-            extra-opts: "-DCHAO_COMPACTION_FODDER=true"
-          },
           {
             name: "eo-chaos-pod",
             chaos-mesh-config: "deploy/chaos-mesh/chaos-mesh-pod-chaos.yaml",
@@ -358,6 +356,7 @@ jobs:
           test-name: ${{ matrix.test.name }}
           chaos-mesh-config: ${{ matrix.test.chaos-mesh-config }}
           repo-path: ${{ env.REPO_PATH }}
+          iterations: ${{ env.ITERATIONS }}
 
       # always collect: green runs upload the slim set (chao-test log + CSVs +
       # redelivery report, a few hundred KB) so every run stays reviewable;
@@ -381,7 +380,7 @@ jobs:
   eo-chaos-424-repro:
     needs: build
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 60
     env:
       REPO_PATH: ${{ github.workspace }}
       AS_PLATFORM_IMAGE_TAG: chao-test-latest
@@ -392,6 +391,8 @@ jobs:
       TOPIC: transaction-1,transaction-2
       TOPIC_PARTITION: 10
       MAX_WAITING_TIME: 600
+      # several test iterations per deployed cluster (scripts/run-iterations.sh)
+      ITERATIONS: 3
       MAIN_CLASS: com.ascentsream.tests.kop.ExactlyOnceMessaging
       EXTRA_JVM_OPTS: ${{ matrix.test.extra-opts || '' }}
 
@@ -430,6 +431,90 @@ jobs:
           test-name: ${{ matrix.test.name }}
           chaos-mesh-config: ${{ matrix.test.chaos-mesh-config }}
           repo-path: ${{ env.REPO_PATH }}
+          iterations: ${{ env.ITERATIONS }}
+
+      - name: package reports
+        if: always()
+        env:
+          ARTIFACT_MODE: ${{ job.status == 'success' && 'slim' || 'full' }}
+        run: ${{ env.REPO_PATH }}/scripts/collect-artifacts.sh "${{ matrix.test.name }}"
+
+      - uses: actions/upload-artifact@v4
+        name: upload reports
+        if: always()
+        with:
+          name: artifacts-${{ matrix.test.name }}
+          path: artifacts-${{ matrix.test.name }}.zip
+
+  # No-chaos baselines: they only need to prove the harness itself is green on
+  # a healthy cluster, so 1 sample in 10 is enough. They run on a run's first
+  # attempt and then on every 10th rerun, which keeps the regular sampling
+  # cycle at 19 test jobs - inside the 20 concurrent jobs of the Free plan,
+  # so no job has to queue behind a second wave.
+  baseline:
+    needs: build
+    if: ${{ github.run_attempt % 10 == 1 }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      REPO_PATH: ${{ github.workspace }}
+      AS_PLATFORM_IMAGE_TAG: chao-test-latest
+      REGISTRY_USERNAME: ${{ secrets.ASCENTSTREAM_DOCKER_USERNAME }}
+      REGISTRY_PASSWORD: ${{ secrets.ASCENTSTREAM_DOCKER_PASSWORD }}
+      KAFKA_BOOTSTRAP_SERVERS: pulsar-asp-broker-headless:9092
+      SEND_MSG_COUNT: ${{ matrix.test.send-msg-count }}
+      TOPIC: ${{ matrix.test.topic }}
+      TOPIC_PARTITION: 10
+      MAX_WAITING_TIME: 600
+      MAIN_CLASS: ${{ matrix.test.main-class }}
+
+    strategy:
+      # other jobs should run even if one test fails
+      fail-fast: false
+      matrix:
+        test: [
+          {
+            name: "eo-normal",
+            chaos-mesh-config: "deploy/chaos-mesh/chaos-mesh-no-chaos.yaml",
+            topic: "transaction-1,transaction-2",
+            send-msg-count: 1000,
+            main-class: "com.ascentsream.tests.kop.ExactlyOnceMessaging"
+          },
+          {
+            name: "alo-normal",
+            chaos-mesh-config: "deploy/chaos-mesh/chaos-mesh-no-chaos.yaml",
+            topic: "at-least-once",
+            send-msg-count: 50000,
+            main-class: "com.ascentsream.tests.kop.AtLeastOnceMessaging"
+          }
+        ]
+
+    steps:
+      - name: Warm up github.com connectivity
+        run: |
+          for i in 1 2 3 4 5; do
+            code=$(curl -s -o /dev/null -w '%{http_code}' --connect-timeout 10 https://github.com || true)
+            if [ -n "$code" ] && [ "$code" != "000" ]; then
+              echo "github.com reachable (HTTP $code)"; exit 0
+            fi
+            echo "github.com unreachable (attempt $i, code=$code), retrying in 15s"; sleep 15
+          done
+          echo "still unreachable after 5 attempts; proceeding to checkout anyway"
+
+      - name: Checkout chao-test codebase
+        uses: actions/checkout@v4
+
+      - name: Download chao-test image
+        uses: actions/download-artifact@v4
+        with:
+          name: chao-test-image
+          path: /tmp
+      - uses: ./.github/actions/run-chaos-test
+        with:
+          test-name: ${{ matrix.test.name }}
+          chaos-mesh-config: ${{ matrix.test.chaos-mesh-config }}
+          repo-path: ${{ env.REPO_PATH }}
+          iterations: '1'
 
       - name: package reports
         if: always()

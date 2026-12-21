@@ -37,6 +37,13 @@ if [ -x "$REPO_PATH/scripts/cp-logs-from-kind.sh" ]; then
   "$REPO_PATH/scripts/cp-logs-from-kind.sh" "$CURRENT_DIR/artifacts/chao-test" || true
 fi
 
+# per-iteration harness logs of multi-iteration jobs (scripts/run-iterations.sh):
+# the final iteration's log is chao-test.log above; the earlier ones live here
+if [ -d "$REPO_PATH/iterations" ]; then
+  mkdir -p "$CURRENT_DIR/artifacts/chao-test/iterations"
+  cp "$REPO_PATH/iterations/"*.log "$CURRENT_DIR/artifacts/chao-test/iterations/" 2>/dev/null || true
+fi
+
 # SLIM MODE (green runs): the section above is all we keep — harness log with the
 # verdict/recovery/redelivery report lines plus the client CSVs (small). Skipping
 # the per-pod log/jstack sweeps keeps green-run artifacts at a few hundred KB while

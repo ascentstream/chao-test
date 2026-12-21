@@ -15,6 +15,10 @@ inputs:
   repo-path:
     description: 'Repository root on the runner ($REPO_PATH)'
     required: true
+  iterations:
+    description: 'Test iterations to run against the one deployed cluster (fail-fast)'
+    required: false
+    default: '1'
 
 runs:
   using: 'composite'
@@ -88,23 +92,17 @@ runs:
         kubectl get pod -n chaos-mesh
       shell: bash
 
-    - name: Run chao-test (${{ inputs.test-name }})
-      run: |
-        kind load docker-image chao-test:latest
-        ${{ inputs.repo-path }}/scripts/run-chao-test.sh
-        kubectl -n pulsar-cluster get pods
+    - name: Load chao-test image into kind
+      run: kind load docker-image chao-test:latest
       shell: bash
 
-    - name: Inject chaos fault
-      run: |
-        sleep 30
-        kubectl -n chaos-mesh apply -f ${{ inputs.chaos-mesh-config }}
-        echo "chaos-mesh workflows:"
-        kubectl -n chaos-mesh get workflow
-        echo "chaos-mesh workflownodes:"
-        kubectl -n chaos-mesh get workflownode --selector="chaos-mesh.org/workflow=asp-platform"
-      shell: bash
-
-    - name: Wait for workflow completion
-      run: ${{ inputs.repo-path }}/scripts/wait-workflow-completion.sh
+    - name: Run chaos test (${{ inputs.test-name }}) x${{ inputs.iterations }}
+      # One deployed cluster serves ITERATIONS test iterations, each with its
+      # own chaos workflow and verdict; the job fails fast on the first failing
+      # one (scripts/run-iterations.sh).
+      run: >-
+        ${{ inputs.repo-path }}/scripts/run-iterations.sh
+        "${{ inputs.test-name }}" "${{ inputs.chaos-mesh-config }}"
+      env:
+        ITERATIONS: ${{ inputs.iterations }}
       shell: bash
