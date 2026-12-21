@@ -376,11 +376,18 @@ jobs:
         with:
           name: artifacts-${{ matrix.test.name }}
           path: artifacts-${{ matrix.test.name }}.zip
-  # #424 (asp-kop) targeted repro: short broker->client loss bursts manufacturing
-  # the "append lands, ack lost, abort, next produce collides" recipe at a much
-  # higher rate than the generic scenarios. Kept as its own job so the default
-  # 20-entry matrix stays untouched.
-  eo-chaos-424-repro:
+  # Targeted repros for the open asp-kop issues. Kept as its own job so the
+  # generic scenarios stay untouched. Each entry may carry its own message
+  # count: a chaos program only counts when the test is still running, and the
+  # generic 1000 msgs/topic (about 110 s of test) does not last long enough for
+  # the burst program below.
+  #   - #424: short broker->client loss bursts manufacturing the "append lands,
+  #     ack lost, abort, next produce collides" recipe.
+  #   - #425: a broker restart whose re-registration the surviving broker
+  #     misses. A HIT turns the iteration red (the producer wedges on the stale
+  #     roster), a MISS is green; <pod>-kop-roster.txt in the artifacts holds
+  #     the roster history of both brokers.
+  eo-targeted-repro:
     needs: build
     runs-on: ubuntu-latest
     timeout-minutes: 60
@@ -406,7 +413,13 @@ jobs:
           {
             name: "eo-chaos-netloss-burst",
             chaos-mesh-config: "deploy/chaos-mesh/chaos-mesh-netloss-burst.yaml",
+            # 10 bursts x 18 s = 172 s of chaos: 2000 msgs/topic keep the test
+            # running for about 190 s after the chaos starts
             send-msg-count: 2000
+          },
+          {
+            name: "eo-425-repro",
+            chaos-mesh-config: "deploy/chaos-mesh/chaos-mesh-425-repro.yaml"
           }
         ]
 

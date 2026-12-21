@@ -37,6 +37,28 @@ if [ -x "$REPO_PATH/scripts/cp-logs-from-kind.sh" ]; then
   "$REPO_PATH/scripts/cp-logs-from-kind.sh" "$CURRENT_DIR/artifacts/chao-test" || true
 fi
 
+# roster history of the KoP brokers: every rebuild of the broker roster logs
+# "Refresh kop brokers new cache ..." (KopEventManager). It is the direct
+# hit/miss evidence of the #425 repro - a stale roster shows the last rebuild
+# dropping a broker that is back - and a cheap health signal for every run.
+while IFS= read -r pod; do
+  [ -z "$pod" ] && continue
+  pod_name=${pod#pod/}
+  roster="$CURRENT_DIR/artifacts/pulsar/${pod_name}-kop-roster.txt"
+  {
+    echo "== kop roster history ($pod_name) =="
+    # file log inside the pod first: it covers the whole life of the pod
+    kubectl -n "$NAMESPACE" exec "$pod_name" -- sh -c \
+      'grep -h "Refresh kop brokers new cache" /pulsar/logs/pulsar-broker.log 2>/dev/null' \
+      2>/dev/null || true
+    # kubelet stdout as a fallback (rotated at ~10MB, so possibly partial)
+    kubectl -n "$NAMESPACE" logs "$pod_name" --tail=200000 2>/dev/null \
+      | grep -F "Refresh kop brokers new cache" || true
+  } > "$roster" 2>&1
+  echo "  kop roster rebuilds ($pod_name): $(grep -c "Refresh kop brokers" "$roster" || true)"
+done < <(kubectl -n "$NAMESPACE" get pods \
+    -l "cluster=pulsar-asp,component=broker,!job-name" -o name 2>/dev/null)
+
 # per-iteration harness logs of multi-iteration jobs (scripts/run-iterations.sh):
 # the final iteration's log is chao-test.log above; the earlier ones live here
 if [ -d "$REPO_PATH/iterations" ]; then

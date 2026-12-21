@@ -1,0 +1,116 @@
+# #425 targeted repro: a broker restart whose re-registration the surviving
+# broker never sees.
+#
+# Mechanism (issue ascentstream/asp-kop#425, live-captured in chao-test big
+# loop c25, 2026-12-20): KoP keeps its broker roster - the `brokers` list of
+# every METADATA response - in a cache that is only rebuilt on a child-change
+# notification of /loadbalance/brokers. When broker-0 is killed, the survivor
+# sees the deletion and shrinks its roster to itself, which is correct while
+# the broker is down. The survivor then has to MISS the re-registration: the
+# znode is created while its ZooKeeper session is down, and on reconnect the
+# persistent watch is re-armed but never replays what it missed. The roster
+# stays stale until the next broker-list change, so the survivor answers
+# METADATA with "leader = broker-0" for partitions whose leader is missing
+# from its brokers list; Kafka clients treat those partitions as leaderless
+# and a producer wedges for good.
+#
+# Three steps make each condition deterministic instead of relying on
+# timeouts:
+#   T0       kill broker-0. The survivor is still connected to ZooKeeper and
+#            processes the deletion (its roster shrinks to itself).
+#   T0+6s    fail every ZooKeeper container for 5s. This tears the survivor's
+#            ZooKeeper connections down for sure: a network partition alone
+#            would leave its TCP connection in place, and the missed event
+#            would simply be retransmitted once the partition lifts. When the
+#            servers come back they restore the sessions with a fresh 30s
+#            timeout (metadataStoreSessionTimeoutMillis), which leaves room
+#            for the isolation below without the survivor's session expiring
+#            - an expired session would delete and re-create the survivor's
+#            own znode, a child change that heals the roster.
+#   T0+11s   cut broker-1 off from ZooKeeper for 28s. broker-0 is untouched,
+#            reconnects as soon as ZooKeeper is back and re-registers inside
+#            this window; the survivor reconnects only at T0+39s.
+#
+# A HIT wedges the exactly-once producer - its METADATA keeps coming from the
+# only broker it still knows, the stale survivor - and the iteration turns
+# red; a MISS is green. The roster history of both brokers is collected into
+# the artifacts as <pod>-kop-roster.txt ("Refresh kop brokers new cache ...").
+apiVersion: chaos-mesh.org/v1alpha1
+kind: Workflow
+metadata:
+  name: asp-platform
+spec:
+  entry: entry
+  templates:
+    - name: entry
+      templateType: Serial
+      children:
+        - kill-broker-0
+        - settle-after-kill
+        - zk-outage
+        - isolate-survivor
+    - name: kill-broker-0
+      deadline: 10s
+      templateType: PodChaos
+      podChaos:
+        action: pod-kill
+        gracePeriod: 0
+        mode: all
+        selector:
+          namespaces:
+            - pulsar-cluster
+          labelSelectors:
+            cluster: pulsar-asp
+            component: broker
+            statefulset.kubernetes.io/pod-name: pulsar-asp-broker-0
+    # time for the survivor to process the deletion before ZooKeeper goes away
+    - name: settle-after-kill
+      deadline: 6s
+      templateType: NetworkChaos
+      networkChaos:
+        action: loss
+        direction: to
+        loss:
+          loss: '0'
+          correlation: '100'
+        mode: all
+        selector:
+          namespaces:
+            - pulsar-cluster
+          labelSelectors:
+            cluster: pulsar-asp
+            component: broker
+    - name: zk-outage
+      deadline: 5s
+      templateType: PodChaos
+      podChaos:
+        action: pod-failure
+        mode: all
+        selector:
+          namespaces:
+            - pulsar-cluster
+          labelSelectors:
+            cluster: pulsar-asp
+            component: zookeeper
+    - name: isolate-survivor
+      deadline: 28s
+      templateType: NetworkChaos
+      networkChaos:
+        action: partition
+        direction: both
+        mode: all
+        selector:
+          namespaces:
+            - pulsar-cluster
+          labelSelectors:
+            cluster: pulsar-asp
+            component: broker
+            statefulset.kubernetes.io/pod-name: pulsar-asp-broker-1
+        target:
+          mode: all
+          selector:
+            namespaces:
+              - pulsar-cluster
+            labelSelectors:
+              cluster: pulsar-asp
+              component: zookeeper
