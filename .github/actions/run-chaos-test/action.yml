@@ -110,7 +110,7 @@ runs:
       # one (scripts/run-iterations.sh). The multi-phase lanes bring their own
       # runner script through the runner-script input.
       run: >-
-        ${{ inputs.repo-path }}/${{ inputs.runner-script }}
+        bash ${{ inputs.repo-path }}/${{ inputs.runner-script }}
         "${{ inputs.test-name }}" "${{ inputs.chaos-mesh-config }}"
       env:
         ITERATIONS: ${{ inputs.iterations }}

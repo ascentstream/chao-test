@@ -761,3 +761,37 @@ class TestRunBaseline:
         assert done.returncode == 1
         assert "baseline-summary: eo=false alo=not-run" in done.stdout
         assert calls_of(cluster, "com.ascentsream.tests.kop.AtLeastOnceMessaging") == []
+
+
+class TestExecutableBit:
+    def test_every_script_the_workflow_executes_directly_is_executable(self) -> None:
+        # 2026-12-22: run-baseline.sh and run-durability.sh reached CI without the
+        # executable bit and their jobs died with "Permission denied". The contract
+        # tests run scripts through bash, so they cannot catch the mode.
+        import re
+
+        repo = SCRIPTS.parent
+        referenced = set(
+            re.findall(
+                r"scripts/[a-z0-9_-]+\.sh",
+                repo.joinpath(".github/workflows/pr-tests.yml").read_text(
+                    encoding="utf-8"
+                ),
+            )
+        )
+        referenced |= set(
+            re.findall(
+                r"scripts/[a-z0-9_-]+\.sh",
+                repo.joinpath(".github/actions/run-chaos-test/action.yml").read_text(
+                    encoding="utf-8"
+                ),
+            )
+        )
+        assert referenced, "the workflow references shell scripts"
+
+        missing = sorted(
+            name
+            for name in referenced
+            if not (repo / name).exists() or not os.access(repo / name, os.X_OK)
+        )
+        assert missing == [], f"scripts without the executable bit: {missing}"
