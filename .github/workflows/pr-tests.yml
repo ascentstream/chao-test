@@ -39,6 +39,20 @@ jobs:
 
       - name: Checkout chao-test codebase
         uses: actions/checkout@v4
+      - name: Test the log tools
+        # scripts/extract_metrics.py, scripts/triage.py and the shell scripts they work
+        # with, against stubs (scripts/tests). Before the Maven build, so that a broken
+        # tool fails the run in seconds and not after the build. pytest goes into a venv of
+        # its own: the system interpreter of a runner may refuse `pip install --user`.
+        run: |
+          if python3 -m venv "$RUNNER_TEMP/log-tools"; then
+            "$RUNNER_TEMP/log-tools/bin/pip" install --quiet --disable-pip-version-check pytest
+            "$RUNNER_TEMP/log-tools/bin/python" -m pytest scripts/tests -q
+          else
+            python3 -m pip install --user --quiet --disable-pip-version-check pytest \
+              || python3 -m pip install --user --quiet --disable-pip-version-check --break-system-packages pytest
+            python3 -m pytest scripts/tests -q
+          fi
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
@@ -171,6 +185,8 @@ jobs:
         if: always()
         env:
           ARTIFACT_MODE: ${{ job.status == 'success' && 'slim' || 'full' }}
+          # a pull request run checks out a merge commit; the PR's head is what was tested
+          CHAO_TEST_COMMIT: ${{ github.event.pull_request.head.sha || github.sha }}
         run: ${{ env.REPO_PATH }}/scripts/collect-artifacts.sh "${{ matrix.test.name }}"
 
       - uses: actions/upload-artifact@v4
@@ -179,6 +195,16 @@ jobs:
         with:
           name: artifacts-${{ matrix.test.name }}
           path: artifacts-${{ matrix.test.name }}.zip
+
+      - uses: actions/upload-artifact@v4
+        # What the job tested and the numbers of each iteration, a few KB, kept from green
+        # runs too: the record every fix and every scenario is measured against.
+        name: upload metrics
+        if: always()
+        with:
+          name: metrics-${{ matrix.test.name }}
+          path: metrics-${{ matrix.test.name }}.zip
+          if-no-files-found: ignore
   idempotence-chao:
     needs: build
     if: ${{ github.event_name != 'workflow_dispatch' }}
@@ -247,6 +273,8 @@ jobs:
         if: always()
         env:
           ARTIFACT_MODE: ${{ job.status == 'success' && 'slim' || 'full' }}
+          # a pull request run checks out a merge commit; the PR's head is what was tested
+          CHAO_TEST_COMMIT: ${{ github.event.pull_request.head.sha || github.sha }}
         run: ${{ env.REPO_PATH }}/scripts/collect-artifacts.sh "${{ matrix.test.name }}"
 
       - uses: actions/upload-artifact@v4
@@ -255,6 +283,16 @@ jobs:
         with:
           name: artifacts-${{ matrix.test.name }}
           path: artifacts-${{ matrix.test.name }}.zip
+
+      - uses: actions/upload-artifact@v4
+        # What the job tested and the numbers of each iteration, a few KB, kept from green
+        # runs too: the record every fix and every scenario is measured against.
+        name: upload metrics
+        if: always()
+        with:
+          name: metrics-${{ matrix.test.name }}
+          path: metrics-${{ matrix.test.name }}.zip
+          if-no-files-found: ignore
 
   eo-chao:
     needs: build
@@ -375,6 +413,8 @@ jobs:
         if: always()
         env:
           ARTIFACT_MODE: ${{ job.status == 'success' && 'slim' || 'full' }}
+          # a pull request run checks out a merge commit; the PR's head is what was tested
+          CHAO_TEST_COMMIT: ${{ github.event.pull_request.head.sha || github.sha }}
         run: ${{ env.REPO_PATH }}/scripts/collect-artifacts.sh "${{ matrix.test.name }}"
 
       - uses: actions/upload-artifact@v4
@@ -383,6 +423,16 @@ jobs:
         with:
           name: artifacts-${{ matrix.test.name }}
           path: artifacts-${{ matrix.test.name }}.zip
+
+      - uses: actions/upload-artifact@v4
+        # What the job tested and the numbers of each iteration, a few KB, kept from green
+        # runs too: the record every fix and every scenario is measured against.
+        name: upload metrics
+        if: always()
+        with:
+          name: metrics-${{ matrix.test.name }}
+          path: metrics-${{ matrix.test.name }}.zip
+          if-no-files-found: ignore
   # Targeted repros for the open asp-kop issues that belong in the sampling
   # cycle, i.e. whose green runs are real samples. Kept as its own job so the
   # generic scenarios stay untouched. An entry may carry its own message
@@ -455,6 +505,8 @@ jobs:
         if: always()
         env:
           ARTIFACT_MODE: ${{ job.status == 'success' && 'slim' || 'full' }}
+          # a pull request run checks out a merge commit; the PR's head is what was tested
+          CHAO_TEST_COMMIT: ${{ github.event.pull_request.head.sha || github.sha }}
         run: ${{ env.REPO_PATH }}/scripts/collect-artifacts.sh "${{ matrix.test.name }}"
 
       - uses: actions/upload-artifact@v4
@@ -463,6 +515,16 @@ jobs:
         with:
           name: artifacts-${{ matrix.test.name }}
           path: artifacts-${{ matrix.test.name }}.zip
+
+      - uses: actions/upload-artifact@v4
+        # What the job tested and the numbers of each iteration, a few KB, kept from green
+        # runs too: the record every fix and every scenario is measured against.
+        name: upload metrics
+        if: always()
+        with:
+          name: metrics-${{ matrix.test.name }}
+          path: metrics-${{ matrix.test.name }}.zip
+          if-no-files-found: ignore
 
   # The #425 repro runs on demand only, never in the sampling cycle: a HIT
   # turns the iteration red by design, so a reliably hitting repro would fail
@@ -534,6 +596,8 @@ jobs:
         if: always()
         env:
           ARTIFACT_MODE: ${{ job.status == 'success' && 'slim' || 'full' }}
+          # a pull request run checks out a merge commit; the PR's head is what was tested
+          CHAO_TEST_COMMIT: ${{ github.event.pull_request.head.sha || github.sha }}
         run: ${{ env.REPO_PATH }}/scripts/collect-artifacts.sh "${{ matrix.test.name }}"
 
       - uses: actions/upload-artifact@v4
@@ -542,6 +606,16 @@ jobs:
         with:
           name: artifacts-${{ matrix.test.name }}
           path: artifacts-${{ matrix.test.name }}.zip
+
+      - uses: actions/upload-artifact@v4
+        # What the job tested and the numbers of each iteration, a few KB, kept from green
+        # runs too: the record every fix and every scenario is measured against.
+        name: upload metrics
+        if: always()
+        with:
+          name: metrics-${{ matrix.test.name }}
+          path: metrics-${{ matrix.test.name }}.zip
+          if-no-files-found: ignore
 
   # No-chaos baselines: they only need to prove the harness itself is green on
   # a healthy cluster, so 1 sample in 10 is enough. They run on a run's first
@@ -620,6 +694,8 @@ jobs:
         if: always()
         env:
           ARTIFACT_MODE: ${{ job.status == 'success' && 'slim' || 'full' }}
+          # a pull request run checks out a merge commit; the PR's head is what was tested
+          CHAO_TEST_COMMIT: ${{ github.event.pull_request.head.sha || github.sha }}
         run: ${{ env.REPO_PATH }}/scripts/collect-artifacts.sh "${{ matrix.test.name }}"
 
       - uses: actions/upload-artifact@v4
@@ -628,3 +704,13 @@ jobs:
         with:
           name: artifacts-${{ matrix.test.name }}
           path: artifacts-${{ matrix.test.name }}.zip
+
+      - uses: actions/upload-artifact@v4
+        # What the job tested and the numbers of each iteration, a few KB, kept from green
+        # runs too: the record every fix and every scenario is measured against.
+        name: upload metrics
+        if: always()
+        with:
+          name: metrics-${{ matrix.test.name }}
+          path: metrics-${{ matrix.test.name }}.zip
+          if-no-files-found: ignore

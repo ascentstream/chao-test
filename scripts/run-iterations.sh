@@ -11,7 +11,8 @@
 # The job fails fast on the first failing iteration: the test pod, the client
 # data dir and the cluster are then still in the failing iteration's state, so
 # the existing forensic collection works unchanged. Green iterations leave
-# only their harness log behind (iterations/iter-N.log).
+# only their harness log behind (iterations/iter-N.log), with the iteration's
+# clock next to it (iter-N.timing) for scripts/extract_metrics.py.
 #
 # Iterations are NOT statistically independent - the cluster carries whatever
 # the previous iterations' chaos left behind - which is fine for hunting
@@ -32,6 +33,10 @@ CHAOS_NS=chaos-mesh
 APP_NS=pulsar-cluster
 WORKFLOW=asp-platform
 LOG_DIR="$REPO_PATH/iterations"
+# The harness can log its first error with its last line, so the first-failure watcher may
+# have just started a copy (a second or two) when the iteration ends. This is how long the
+# end of an iteration waits for the watcher before stopping it.
+WATCHER_GRACE_SECONDS=10
 
 if ! [[ "$ITERATIONS" =~ ^[0-9]+$ ]] || [ "$ITERATIONS" -lt 1 ]; then
   echo "ITERATIONS must be a positive integer, got '$ITERATIONS'"
@@ -104,6 +109,7 @@ for i in $(seq 1 "$ITERATIONS"); do
     fi
   fi
 
+  iteration_start=$(date +%s)
   echo "=== iteration $i/$ITERATIONS start ($(date -u +%H:%M:%SZ)) test=$TEST_NAME chaos=$CHAOS_CONFIG ==="
   # The bookie-stdout and force-GC helpers started by the first iteration keep
   # running for the whole job; later iterations only create the test pod.
@@ -118,9 +124,17 @@ for i in $(seq 1 "$ITERATIONS"); do
   GROUP_ID="group-$i"
   export GROUP_ID
   "$REPO_PATH/scripts/run-chao-test.sh"
+  pod_created=$(date +%s)
   kubectl -n "$APP_NS" get pods
 
+  # From here on a watcher follows the test pod's output and, on the harness's first error
+  # line, copies the client logs on the kind node aside before they can rotate away
+  # (scripts/first-failure-watch.sh).
+  bash "$REPO_PATH/scripts/first-failure-watch.sh" "$i" > "$LOG_DIR/iter-$i.first-failure.log" 2>&1 &
+  WATCHER_PID=$!
+
   sleep 30
+  chaos_applied=$(date +%s)
   kubectl -n "$CHAOS_NS" apply -f "$CHAOS_CONFIG"
   echo "chaos-mesh workflows:"
   kubectl -n "$CHAOS_NS" get workflow
@@ -129,7 +143,29 @@ for i in $(seq 1 "$ITERATIONS"); do
 
   "$REPO_PATH/scripts/wait-workflow-completion.sh"
   rc=$?
+  test_done=$(date +%s)
+  # When the chaos really ran: the Workflow object is still there (the next iteration's
+  # cleanup deletes it) and states its own start and finish. The wait above ends with the
+  # test pod, which usually outlives the chaos, so this is the only honest chaos end time.
+  read -r chaos_start_time chaos_finish_time <<< "$(kubectl -n "$CHAOS_NS" get workflow "$WORKFLOW" \
+      -o jsonpath='{.status.startTime} {.status.finishTime}' 2>/dev/null)"
+  for _ in $(seq 1 "$WATCHER_GRACE_SECONDS"); do
+    kill -0 "$WATCHER_PID" 2>/dev/null || break
+    sleep 1
+  done
+  kill "$WATCHER_PID" 2>/dev/null
+  wait "$WATCHER_PID" 2>/dev/null
   kubectl -n "$APP_NS" logs chao-test > "$LOG_DIR/iter-$i.log"
+  # The iteration's clock, read by scripts/extract_metrics.py.
+  {
+    echo "iteration=$i"
+    echo "iteration_start=$iteration_start"
+    echo "pod_created=$pod_created"
+    echo "chaos_applied=$chaos_applied"
+    echo "chaos_start_time=$chaos_start_time"
+    echo "chaos_finish_time=$chaos_finish_time"
+    echo "test_done=$test_done"
+  } > "$LOG_DIR/iter-$i.timing"
 
   if [ "$rc" -eq 0 ]; then
     VERDICTS+=("iter-$i=true")

@@ -63,11 +63,21 @@ done < <(kubectl -n "$NAMESPACE" get pods \
     -l "cluster=pulsar-asp,component=broker,!job-name" -o name 2>/dev/null)
 
 # per-iteration harness logs of multi-iteration jobs (scripts/run-iterations.sh):
-# the final iteration's log is chao-test.log above; the earlier ones live here
+# the final iteration's log is chao-test.log above; the earlier ones live here.
+# iter-N.first-failure.log ends in .log as well; iter-N.timing is the iteration's clock.
 if [ -d "$REPO_PATH/iterations" ]; then
   mkdir -p "$CURRENT_DIR/artifacts/chao-test/iterations"
-  cp "$REPO_PATH/iterations/"*.log "$CURRENT_DIR/artifacts/chao-test/iterations/" 2>/dev/null || true
+  cp "$REPO_PATH/iterations/"*.log "$REPO_PATH/iterations/"*.timing \
+     "$CURRENT_DIR/artifacts/chao-test/iterations/" 2>/dev/null || true
 fi
+
+# What this job tested and how each iteration went - in every bundle, green or not. A sample
+# is only worth something next to the build it ran against, and the numbers of the green
+# iterations are what a fix is measured against. The metrics get an archive of their own so
+# that a sampling loop can keep them from every cycle without the logs.
+TEST_NAME="$TEST_NAME" "$REPO_PATH/scripts/build-info.sh" "$CURRENT_DIR/artifacts/build-info.txt" || true
+python3 "$REPO_PATH/scripts/extract_metrics.py" "$CURRENT_DIR/artifacts" || true
+zip -q -r "metrics-${TEST_NAME}.zip" artifacts/metrics artifacts/build-info.txt
 
 # SLIM MODE (green runs): the section above is all we keep — harness log with the
 # verdict/recovery/redelivery report lines plus the client CSVs (small). Skipping
@@ -122,8 +132,9 @@ the fodder-death window) ($pod_name) =="
         | grep -iE "compact|gcwait|entrylogsizelimit" | head -30
     done
   } > "$CURRENT_DIR/artifacts/pulsar/bookie-configmaps.txt" 2>&1 || true
-  zip -r "artifacts-${TEST_NAME}.zip" artifacts/chao-test artifacts/pulsar >/dev/null
-  echo "=== Built slim artifacts-${TEST_NAME}.zip ==="
+  zip -r "artifacts-${TEST_NAME}.zip" artifacts/chao-test artifacts/pulsar \
+      artifacts/metrics artifacts/build-info.txt >/dev/null
+  echo "=== Built slim artifacts-${TEST_NAME}.zip + metrics-${TEST_NAME}.zip ==="
   exit 0
 fi
 
@@ -198,6 +209,13 @@ if [ "$WITH_HEAP" == "true" ]; then
       "$CURRENT_DIR/artifacts/pulsar/heap-${pod_name}.bin" || true
   done < <(kubectl -n "$NAMESPACE" get pods -l "cluster=pulsar-asp,component=broker" -o name 2>/dev/null)
 fi
+
+# 3b. A first assessment of the failure: scripts/triage.py recognises the signatures of the
+#     failures that were already read (client-side defects, KoP wedges, a stale roster, a
+#     lost head of a partition, stalled ledger writes, a platform that did not recover) and
+#     writes triage.md with the lines each finding rests on.
+python3 "$REPO_PATH/scripts/triage.py" "$CURRENT_DIR/artifacts" \
+  || echo "triage failed; the bundle is complete without it"
 
 # 4. Zip everything for upload-artifact
 zip -r "artifacts-${TEST_NAME}.zip" artifacts >/dev/null

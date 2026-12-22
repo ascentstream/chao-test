@@ -1,0 +1,630 @@
+"""Contract tests of the shell scripts, run against stub kubectl / docker / sleep binaries: what
+a script must ask the cluster for, and what it must leave behind. The stubs refuse every call
+they do not know (exit 99), so a script that starts relying on something untested fails here.
+"""
+
+import json
+import os
+import shutil
+import subprocess
+from pathlib import Path
+
+import pytest
+
+SCRIPTS = Path(__file__).resolve().parents[1]
+
+KUBECTL = r"""#!/usr/bin/env bash
+echo "kubectl $*" >> "$STUB_DIR/kube.log"
+case "$*" in
+  "-n pulsar-cluster get pods") echo "pulsar-asp-broker-0   1/1   Running";;
+  "-n pulsar-cluster get pods -l cluster=pulsar-asp,component=broker,!job-name -o name")
+    printf 'pod/pulsar-asp-broker-0\npod/pulsar-asp-broker-1\n';;
+  "-n pulsar-cluster get pod pulsar-asp-broker-0 -o jsonpath="*) echo "broker0@sha256:image0";;
+  "-n pulsar-cluster get pod pulsar-asp-broker-1 -o jsonpath="*) echo "broker1@sha256:image1";;
+  "-n pulsar-cluster exec pulsar-asp-broker-0 -- bash -c"*) exit "${STUB_ZK_RC_0:-0}";;
+  "-n pulsar-cluster exec pulsar-asp-broker-1 -- bash -c"*) exit "${STUB_ZK_RC_1:-0}";;
+  "-n pulsar-cluster exec pulsar-asp-broker-0 -- sh -c "*)
+    [ -n "${STUB_BROKER_0_DOWN:-}" ] && exit 1
+    echo "sha0  /pulsar/protocols/pulsar-protocol-handler-kafka-4.0.15.0.nar";;
+  "-n pulsar-cluster exec pulsar-asp-broker-1 -- sh -c "*)
+    [ -n "${STUB_BROKER_1_DOWN:-}" ] && exit 1
+    echo "sha1  /pulsar/protocols/pulsar-protocol-handler-kafka-4.0.15.0.nar";;
+  "-n chaos-mesh delete workflow asp-platform"*) exit 0;;
+  "-n chaos-mesh get podchaos,networkchaos,stresschaos,iochaos --no-headers") exit 0;;
+  "-n pulsar-cluster delete pod chao-test"*) exit 0;;
+  "-n pulsar-cluster wait pod -l cluster=pulsar-asp,!job-name --for=condition=Ready --timeout=300s")
+    exit "${STUB_WAIT_RC:-0}";;
+  "-n chaos-mesh apply -f "*)
+    echo "applied $(date +%s)" >> "$STUB_DIR/applied"
+    echo "workflow.chaos-mesh.org/asp-platform created";;
+  "-n chaos-mesh get workflow") echo "NAME           AGE";;
+  "-n chaos-mesh get workflownode"*) echo "(no workflownodes)";;
+  "-n chaos-mesh get workflow asp-platform -o jsonpath="*)
+    echo "${STUB_CHAOS_TIMES:-2026-12-22T06:30:00Z 2026-12-22T06:31:30Z}";;
+  "-n pulsar-cluster logs -f chao-test")
+    [ -n "${STUB_POD_NEVER_STARTS:-}" ] && exit 1
+    [ -n "${STUB_LOGS_HANG:-}" ] && exec /bin/sleep 30
+    cat "$STUB_DIR/pod.log";;
+  "-n pulsar-cluster logs chao-test")
+    [ -n "${STUB_POD_NEVER_STARTS:-}" ] && exit 1
+    cat "$STUB_DIR/pod.log";;
+  "-n pulsar-cluster get pod chao-test -o jsonpath="*)
+    [ -z "${STUB_NODE_UNKNOWN:-}" ] && echo "kind-control-plane";;
+  "-n pulsar-cluster get pod chao-test -o wide")
+    printf 'NAME READY STATUS RESTARTS AGE IP NODE\n'
+    printf 'chao-test 0/1 Completed 0 10m 10.244.0.36 %s\n' "${STUB_NODE_WIDE_NAME-kind-control-plane}";;
+  *) [ -z "${STUB_PERMISSIVE:-}" ] || exit 0
+     echo "stub kubectl: UNHANDLED: kubectl $*" >&2; exit 99;;
+esac
+"""
+
+DOCKER = r"""#!/usr/bin/env bash
+echo "docker $*" >> "$STUB_DIR/docker.log"
+case "$*" in
+  "image inspect chao-test:latest --format "*) echo "sha256:harness";;
+  "ps -aqf name=kind-control-plane") [ -z "${STUB_NO_NODE:-}" ] && echo "nodecontainer";;
+  "ps -aqf name="*) echo "stub docker: UNHANDLED: docker $*" >&2; exit 99;;
+  "exec nodecontainer test -d /kind/chao-test/evidence") [ -z "${STUB_NO_EVIDENCE:-}" ];;
+  "exec nodecontainer "*) echo "ok";;
+  "cp nodecontainer:"*) ;;
+  *) echo "stub docker: UNHANDLED: docker $*" >&2; exit 99;;
+esac
+"""
+
+RUN_CHAO_TEST = r"""#!/usr/bin/env bash
+# the stub of the harness launcher: counts its calls and leaves the pod's output behind
+echo "run SKIP_HELPERS=$SKIP_HELPERS GROUP_ID=$GROUP_ID" >> "$STUB_DIR/calls.log"
+runs=$(wc -l < "$STUB_DIR/calls.log" | tr -d ' ')
+if [ "$runs" = "${STUB_FAIL_AT:-}" ]; then
+  printf '%s\n' "[2026-12-22 06:38:40,000][main][INFO]- working" \
+    "[2026-12-22 06:38:41,000][txn-send-worker][ERROR][com.ascentsream.tests.kop.task.ProducerTransactionTask:162]- send batch 465 error" \
+    "[2026-12-22 06:38:47,500][main][INFO]- chao test result : false." > "$STUB_DIR/pod.log"
+else
+  echo "[2026-12-22 06:38:47,500][main][INFO]- chao test result : true." > "$STUB_DIR/pod.log"
+fi
+"""
+
+WAIT = r"""#!/usr/bin/env bash
+# the stub of wait-workflow-completion.sh: streams the pod's output, fails on a false verdict
+cat "$STUB_DIR/pod.log"
+grep -q "chao test result : true" "$STUB_DIR/pod.log"
+"""
+
+
+class Cluster:
+    """A stub cluster: the stub commands first on PATH, a fake repository, and what they logged."""
+
+    def __init__(self, root: Path) -> None:
+        self.root = root
+        self.bin = root / "bin"
+        self.repo = root / "repo"
+        (self.bin).mkdir()
+        (self.repo / "scripts").mkdir(parents=True)
+        (self.root / "work").mkdir()
+        self.write_stub("kubectl", KUBECTL)
+        self.write_stub("docker", DOCKER)
+        self.write_stub(
+            "sleep",
+            '#!/usr/bin/env bash\necho "$@" >> "$STUB_DIR/sleep.log"\nexit 0\n',
+        )
+        self.write_stub("zip", ZIP)
+        for name, body in (
+            ("run-chao-test.sh", RUN_CHAO_TEST),
+            ("wait-workflow-completion.sh", WAIT),
+        ):
+            (self.repo / "scripts" / name).write_text(body, encoding="utf-8")
+            (self.repo / "scripts" / name).chmod(0o755)
+        self.copy_real("run-iterations.sh")
+        self.copy_real("first-failure-watch.sh")
+        self.copy_real("cp-logs-from-kind.sh")
+        for tool in (
+            "build-info.sh",
+            "extract_metrics.py",
+            "triage.py",
+            "signatures.py",
+            "chaolib.py",
+        ):
+            shutil.copy(SCRIPTS / tool, self.repo / "scripts" / tool)
+
+    def write_stub(self, name: str, body: str) -> None:
+        (self.bin / name).write_text(body, encoding="utf-8")
+        (self.bin / name).chmod(0o755)
+
+    def copy_real(self, name: str) -> None:
+        shutil.copy(SCRIPTS / name, self.repo / "scripts" / name)
+
+    def run(self, script: str, *args: str, **env: str) -> subprocess.CompletedProcess:
+        environment = {
+            **os.environ,
+            "PATH": f"{self.bin}:{os.environ['PATH']}",
+            "STUB_DIR": str(self.root),
+            "REPO_PATH": str(self.repo),
+            "MAIN_CLASS": "stub.Main",
+            **env,
+        }
+        return subprocess.run(
+            ["bash", str(SCRIPTS / script), *args],
+            cwd=self.root / "work",
+            env=environment,
+            capture_output=True,
+            text=True,
+            timeout=120,
+            check=False,
+        )
+
+    def set_pod_log(self, lines: list) -> None:
+        """What `kubectl logs chao-test` will answer from now on."""
+        (self.root / "pod.log").write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    def logged(self, name: str) -> list[str]:
+        path = self.root / name
+        return path.read_text(encoding="utf-8").splitlines() if path.is_file() else []
+
+    def count(self, name: str, call: str) -> int:
+        return sum(call in line for line in self.logged(name))
+
+
+@pytest.fixture
+def cluster(tmp_path) -> Cluster:
+    return Cluster(tmp_path)
+
+
+FAILING_POD_LOG = [
+    "[2026-12-22 06:38:40,000][main][INFO]- working",
+    (
+        "[2026-12-22 06:38:41,000][txn-send-worker][ERROR]"
+        "[com.ascentsream.tests.kop.task.ProducerTransactionTask:162]- send batch 465 error"
+    ),
+    "[2026-12-22 06:38:47,500][main][INFO]- chao test result : false.",
+]
+
+ZIP = """#!/usr/bin/env bash
+# the stub of zip: notes the archive and its content, and creates the archive
+echo "zip $*" >> "$STUB_DIR/zip.log"
+for arg in "$@"; do
+  case "$arg" in
+    -*) ;;
+    *) : > "$arg"; break;;
+  esac
+done
+"""
+
+GREEN_POD_LOG = ["[2026-12-22 06:38:47,500][main][INFO]- chao test result : true."]
+
+
+class TestBuildInfo:
+    @pytest.mark.integration
+    def test_it_names_the_commit_and_every_brokers_image_and_nar(
+        self, cluster: Cluster
+    ) -> None:
+        done = cluster.run(
+            "build-info.sh",
+            "out/build-info.txt",
+            CHAO_TEST_COMMIT="abc123",
+            TEST_NAME="eo-mix",
+        )
+
+        assert done.returncode == 0
+        written = (cluster.root / "work/out/build-info.txt").read_text(encoding="utf-8")
+        assert written == done.stdout
+        lines = written.splitlines()
+        assert "chao_test_commit: abc123" in lines
+        assert "test_name: eo-mix" in lines
+        assert "harness_image_id: sha256:harness" in lines
+        assert "pulsar-asp-broker-0 image: broker0@sha256:image0" in lines
+        assert "pulsar-asp-broker-1 image: broker1@sha256:image1" in lines
+        nar = "pulsar-protocol-handler-kafka-4.0.15.0.nar"
+        assert (
+            f"pulsar-asp-broker-0 kop nar sha256: sha0  /pulsar/protocols/{nar}"
+            in lines
+        )
+        assert (
+            f"pulsar-asp-broker-1 kop nar sha256: sha1  /pulsar/protocols/{nar}"
+            in lines
+        )
+
+    @pytest.mark.integration
+    def test_a_broker_that_is_down_is_said_to_be_unavailable(
+        self, cluster: Cluster
+    ) -> None:
+        done = cluster.run("build-info.sh", "b.txt", STUB_BROKER_1_DOWN="1")
+
+        assert done.returncode == 0, "one unreachable broker must not lose the rest"
+        assert "pulsar-asp-broker-1 kop nar sha256: unavailable" in done.stdout
+        assert "pulsar-asp-broker-0 kop nar sha256: sha0" in done.stdout
+
+
+class TestFirstFailureWatch:
+    @pytest.mark.integration
+    def test_it_copies_the_client_logs_once_the_harness_errors(
+        self, cluster: Cluster
+    ) -> None:
+        cluster.set_pod_log(FAILING_POD_LOG)
+        done = cluster.run("first-failure-watch.sh", "2")
+
+        assert done.returncode == 0, done.stderr
+        [command] = [
+            line
+            for line in cluster.logged("docker.log")
+            if "exec nodecontainer" in line
+        ]
+        for part in (
+            "exec nodecontainer sh -c",
+            "mkdir -p",
+            "/kind/chao-test/evidence/iter-2-first-failure",
+            "cp -a",
+            "/kind/chao-test/data/logs/.",
+            "SNAPSHOT_AT_UTC",
+        ):
+            assert part in command, part
+        assert "first-failure: client logs of iteration 2 copied" in done.stdout
+        assert (
+            "send batch 465 error" in done.stdout
+        ), "it repeats the line that triggered it"
+
+    @pytest.mark.integration
+    def test_the_retry_noise_of_the_admin_client_is_not_a_failure(
+        self, cluster: Cluster
+    ) -> None:
+        (cluster.root / "pod.log").write_text(
+            "[2026-12-22 06:38:40,000][main][ERROR]"
+            "[com.ascentsream.tests.kop.common.KafkaClientUtils:138]- new adminClient error\n",
+            encoding="utf-8",
+        )
+
+        done = cluster.run("first-failure-watch.sh", "1")
+
+        assert done.returncode == 0
+        assert cluster.logged("docker.log") == []
+
+    @pytest.mark.integration
+    def test_it_ends_quietly_when_the_test_ends_without_an_error(
+        self, cluster: Cluster
+    ) -> None:
+        (cluster.root / "pod.log").write_text(
+            "\n".join(GREEN_POD_LOG) + "\n", encoding="utf-8"
+        )
+
+        done = cluster.run("first-failure-watch.sh", "1")
+
+        assert (done.returncode, done.stdout) == (0, "")
+        assert cluster.logged("docker.log") == []
+
+    @pytest.mark.integration
+    def test_a_missing_kind_node_is_reported_not_ignored(
+        self, cluster: Cluster
+    ) -> None:
+        cluster.set_pod_log(FAILING_POD_LOG)
+        done = cluster.run("first-failure-watch.sh", "1", STUB_NO_NODE="1")
+
+        assert done.returncode == 1
+        assert "cannot find the kind node container" in done.stdout
+
+
+def iterations(cluster: Cluster) -> Path:
+    return cluster.repo / "iterations"
+
+
+class TestRunIterations:
+    @pytest.mark.integration
+    def test_three_green_iterations(self, cluster: Cluster) -> None:
+        done = cluster.run("run-iterations.sh", "t1", "deploy/x.yaml", ITERATIONS="3")
+
+        assert done.returncode == 0, done.stderr
+        assert "iteration-summary: iter-1=true iter-2=true iter-3=true" in done.stdout
+        calls = cluster.logged("calls.log")
+        assert [call.split()[1] for call in calls] == [
+            "SKIP_HELPERS=0",
+            "SKIP_HELPERS=1",
+            "SKIP_HELPERS=1",
+        ], "the helper loops run in the first iteration only"
+        assert [call.split()[2] for call in calls] == [
+            "GROUP_ID=group-1",
+            "GROUP_ID=group-2",
+            "GROUP_ID=group-3",
+        ], "a fresh consumer group per iteration"
+        assert cluster.count("kube.log", "delete workflow asp-platform") == 2
+        assert cluster.count("kube.log", "delete pod chao-test") == 2
+        assert (
+            cluster.count(
+                "kube.log",
+                "wait pod -l cluster=pulsar-asp,!job-name --for=condition=Ready",
+            )
+            == 2
+        )
+        assert all((iterations(cluster) / f"iter-{n}.log").is_file() for n in (1, 2, 3))
+
+    @pytest.mark.integration
+    def test_it_fails_fast_on_the_first_red_iteration(self, cluster: Cluster) -> None:
+        done = cluster.run(
+            "run-iterations.sh", "t2", "deploy/x.yaml", ITERATIONS="3", STUB_FAIL_AT="2"
+        )
+
+        assert done.returncode == 1
+        assert "iteration-summary: iter-1=true iter-2=false" in done.stdout
+        assert len(cluster.logged("calls.log")) == 2, "no third harness run"
+        assert not (iterations(cluster) / "iter-3.log").exists()
+        assert (
+            cluster.count("kube.log", "delete pod chao-test") == 1
+        ), "the failing iteration's pod is left for the forensic collection"
+        assert "result : false" in (iterations(cluster) / "iter-2.log").read_text(
+            encoding="utf-8"
+        )
+
+    @pytest.mark.integration
+    def test_a_single_iteration_cleans_up_nothing(self, cluster: Cluster) -> None:
+        done = cluster.run("run-iterations.sh", "t3", "deploy/x.yaml")
+
+        assert done.returncode == 0
+        assert cluster.count("kube.log", "delete") == 0
+        assert cluster.count("kube.log", "wait pod") == 0
+        assert cluster.logged("calls.log")[0].endswith("GROUP_ID=group-1")
+
+    @pytest.mark.integration
+    def test_a_platform_that_does_not_recover_stops_the_job_with_its_own_exit_code(
+        self, cluster: Cluster
+    ) -> None:
+        done = cluster.run(
+            "run-iterations.sh", "t4", "deploy/x.yaml", ITERATIONS="3", STUB_WAIT_RC="1"
+        )
+
+        assert done.returncode == 2
+        assert "did not recover" in done.stdout
+        assert "iteration-summary: iter-1=true iter-2=not-run" in done.stdout
+        assert len(cluster.logged("calls.log")) == 1
+
+    @pytest.mark.integration
+    def test_a_broker_cut_off_from_zookeeper_stops_the_job(
+        self, cluster: Cluster
+    ) -> None:
+        done = cluster.run(
+            "run-iterations.sh", "t5", "deploy/x.yaml", ITERATIONS="3", STUB_ZK_RC_1="1"
+        )
+
+        assert done.returncode == 2
+        assert (
+            "pulsar-asp-broker-1 cannot open a TCP connection to ZooKeeper"
+            in done.stdout
+        )
+        assert len(cluster.logged("calls.log")) == 1
+
+
+class TestRunIterationsEvidence:
+    """What each iteration leaves behind for the metrics and the first-failure snapshot."""
+
+    @pytest.mark.integration
+    def test_every_iteration_writes_its_timing(self, cluster: Cluster) -> None:
+        cluster.run("run-iterations.sh", "t6", "deploy/x.yaml", ITERATIONS="2")
+
+        timing = dict(
+            line.split("=", 1)
+            for line in (iterations(cluster) / "iter-2.timing")
+            .read_text(encoding="utf-8")
+            .splitlines()
+        )
+        assert timing["iteration"] == "2"
+        assert timing["chaos_start_time"] == "2026-12-22T06:30:00Z"
+        assert timing["chaos_finish_time"] == "2026-12-22T06:31:30Z"
+        stamps = [
+            int(timing[key])
+            for key in ("iteration_start", "pod_created", "chaos_applied", "test_done")
+        ]
+        assert stamps == sorted(stamps), "the iteration's own clock runs forward"
+        assert (iterations(cluster) / "iter-1.timing").is_file()
+
+    @pytest.mark.integration
+    def test_the_chaos_times_are_read_before_the_workflow_is_deleted(
+        self, cluster: Cluster
+    ) -> None:
+        cluster.run("run-iterations.sh", "t7", "deploy/x.yaml", ITERATIONS="2")
+
+        calls = cluster.logged("kube.log")
+        lookups = [
+            n
+            for n, call in enumerate(calls)
+            if "get workflow asp-platform -o jsonpath" in call
+        ]
+        assert len(lookups) == 2, "the start and finish of every iteration's chaos"
+        for lookup in lookups:
+            # read while this iteration's Workflow still exists: the latest cluster call
+            # before the lookup must be the apply, not a cleanup of an earlier workflow
+            earlier = [
+                call
+                for call in calls[:lookup]
+                if "apply -f" in call or "delete workflow asp-platform" in call
+            ]
+            assert earlier, "the lookup follows the iteration's own apply"
+            assert "apply -f" in earlier[-1], earlier[-1]
+
+    @pytest.mark.integration
+    def test_the_watcher_follows_every_iteration_and_ends_with_it(
+        self, cluster: Cluster
+    ) -> None:
+        done = cluster.run("run-iterations.sh", "t8", "deploy/x.yaml", ITERATIONS="2")
+
+        assert done.returncode == 0, done.stderr
+        assert cluster.count("kube.log", "logs -f chao-test") == 2
+        assert (iterations(cluster) / "iter-1.first-failure.log").is_file()
+        assert (iterations(cluster) / "iter-2.first-failure.log").is_file()
+        assert cluster.logged("docker.log") == [], "a green iteration copies nothing"
+
+    @pytest.mark.integration
+    def test_a_failing_iteration_gets_its_client_logs_put_aside(
+        self, cluster: Cluster
+    ) -> None:
+        cluster.run(
+            "run-iterations.sh", "t9", "deploy/x.yaml", ITERATIONS="2", STUB_FAIL_AT="2"
+        )
+
+        [command] = [
+            line
+            for line in cluster.logged("docker.log")
+            if "exec nodecontainer" in line
+        ]
+        assert "/kind/chao-test/evidence/iter-2-first-failure" in command
+        assert "client logs of iteration 2 copied" in (
+            iterations(cluster) / "iter-2.first-failure.log"
+        ).read_text(encoding="utf-8")
+
+
+def copies(cluster: Cluster) -> list[str]:
+    return [
+        line.split(" cp ", 1)[1]
+        for line in cluster.logged("docker.log")
+        if " cp " in line
+    ]
+
+
+class TestCopyLogs:
+    @pytest.mark.integration
+    def test_a_failure_bundle_takes_the_first_failure_evidence_along(
+        self, cluster: Cluster
+    ) -> None:
+        done = cluster.run("cp-logs-from-kind.sh", "out", ARTIFACT_MODE="full")
+
+        assert done.returncode == 0, done.stderr
+        assert "nodecontainer:/kind/chao-test/data/ out" in copies(cluster)
+        assert "nodecontainer:/kind/chao-test/evidence out" in copies(cluster)
+
+    @pytest.mark.integration
+    def test_a_green_bundle_leaves_the_evidence_out(self, cluster: Cluster) -> None:
+        cluster.run("cp-logs-from-kind.sh", "out", ARTIFACT_MODE="slim")
+
+        assert copies(cluster) == ["nodecontainer:/kind/chao-test/data/ out"]
+
+    @pytest.mark.integration
+    def test_nothing_more_is_copied_when_nothing_was_put_aside(
+        self, cluster: Cluster
+    ) -> None:
+        cluster.run("cp-logs-from-kind.sh", "out", STUB_NO_EVIDENCE="1")
+
+        assert copies(cluster) == ["nodecontainer:/kind/chao-test/data/ out"]
+
+
+RED_ITERATION_LOG = (
+    "[2026-12-22 06:38:00,123][main][INFO]- start\n"
+    "[2026-12-22 06:38:41,000][txn-send-worker][ERROR]"
+    "[com.ascentsream.tests.kop.task.ProducerTransactionTask:162]- send batch 465 error\n"
+    "java.util.concurrent.ExecutionException: org.apache.kafka.common.errors.TimeoutException: "
+    "Expiring 1 record(s) for transaction-1-9:6395 ms has passed since batch creation\n"
+    "[2026-12-22 06:38:48,000][main][ERROR][com.ascentsream.tests.kop.ExactlyOnceMessaging:261]- "
+    "producer wedge: accounted 1630/2000 messages (sent 1630 + skipped 0) - a recovery failure\n"
+    "[2026-12-22 06:38:49,500][main][INFO]- chao test result : false.\n"
+)
+
+
+def collected(cluster: Cluster, **env: str) -> subprocess.CompletedProcess:
+    """Run collect-artifacts.sh on a job that left one red iteration behind."""
+    runs = cluster.repo / "iterations"
+    runs.mkdir()
+    (runs / "iter-1.log").write_text(RED_ITERATION_LOG, encoding="utf-8")
+    (runs / "iter-1.timing").write_text(
+        "iteration=1\nchaos_applied=1\n", encoding="utf-8"
+    )
+    (runs / "iter-1.first-failure.log").write_text("copied\n", encoding="utf-8")
+    cluster.set_pod_log(RED_ITERATION_LOG.splitlines())
+    (cluster.root / "pod.log").write_text(RED_ITERATION_LOG, encoding="utf-8")
+    return cluster.run(
+        "collect-artifacts.sh", "eo-x", CHAO_TEST_COMMIT="deadbeef", **env
+    )
+
+
+def artifact(cluster: Cluster, path: str) -> Path:
+    return cluster.root / "work/artifacts" / path
+
+
+class TestCollectArtifacts:
+    @pytest.mark.integration
+    def test_a_red_job_leaves_metrics_build_info_and_a_triage(
+        self, cluster: Cluster
+    ) -> None:
+        done = collected(cluster, STUB_PERMISSIVE="1")
+
+        assert done.returncode == 0, done.stderr
+        build_info = artifact(cluster, "build-info.txt").read_text(encoding="utf-8")
+        assert "chao_test_commit: deadbeef" in build_info
+        assert "pulsar-asp-broker-0 kop nar sha256: sha0" in build_info
+        metrics = json.loads(
+            artifact(cluster, "metrics/iter-1.json").read_text(encoding="utf-8")
+        )
+        assert (metrics["verdict"], metrics["send_failures"]) == (False, 1)
+        assert metrics["chaos_applied_s"] == 1
+        triage_text = artifact(cluster, "triage.md").read_text(encoding="utf-8")
+        assert "First assessment: kop-suspect" in triage_text
+        for kept in ("iter-1.log", "iter-1.timing", "iter-1.first-failure.log"):
+            assert artifact(cluster, "chao-test/iterations/" + kept).is_file()
+        packed = cluster.logged("zip.log")
+        # the full bundle is the whole artifacts directory, triage.md included
+        assert "zip -r artifacts-eo-x.zip artifacts" in packed
+        assert (
+            "zip -q -r metrics-eo-x.zip artifacts/metrics artifacts/build-info.txt"
+            in packed
+        )
+
+    @pytest.mark.integration
+    def test_a_green_job_stays_slim_but_keeps_metrics_and_build_info(
+        self, cluster: Cluster
+    ) -> None:
+        done = collected(cluster, STUB_PERMISSIVE="1", ARTIFACT_MODE="slim")
+
+        assert done.returncode == 0, done.stderr
+        assert artifact(cluster, "build-info.txt").is_file()
+        assert artifact(cluster, "metrics/iterations.tsv").is_file()
+        assert not artifact(
+            cluster, "triage.md"
+        ).exists(), "nothing to triage in a green job"
+        slim = [
+            line for line in cluster.logged("zip.log") if "artifacts-eo-x.zip" in line
+        ]
+        [slim] = slim
+        assert "artifacts/pulsar/pulsar-asp-broker-0-jstack.txt" not in slim
+        assert "artifacts/metrics" in slim and "artifacts/build-info.txt" in slim
+
+
+class TestSecondRead:
+    """What a second read of the scripts found."""
+
+    @pytest.mark.integration
+    def test_a_watcher_still_busy_at_the_end_is_given_time_to_finish(
+        self, cluster: Cluster
+    ) -> None:
+        # The harness's first error can come with its last line: the watcher then starts its
+        # copy just as the iteration ends, and killing it at once would cut the copy short.
+        done = cluster.run(
+            "run-iterations.sh", "r1", "deploy/x.yaml", STUB_LOGS_HANG="1"
+        )
+
+        assert done.returncode == 0, done.stderr
+        assert (
+            len(cluster.logged("sleep.log")) == 11
+        ), "one sleep before the chaos, then ten of waiting for the watcher"
+
+    @pytest.mark.integration
+    def test_a_watcher_that_already_ended_is_not_waited_for(
+        self, cluster: Cluster
+    ) -> None:
+        cluster.run("run-iterations.sh", "r2", "deploy/x.yaml")
+
+        assert len(cluster.logged("sleep.log")) == 1
+
+    @pytest.mark.integration
+    def test_an_unknown_node_never_matches_just_any_container(
+        self, cluster: Cluster
+    ) -> None:
+        cluster.set_pod_log(FAILING_POD_LOG)
+
+        done = cluster.run("first-failure-watch.sh", "1", STUB_NODE_UNKNOWN="1")
+
+        assert done.returncode == 1
+        assert "cannot tell which kind node" in done.stdout
+        assert (
+            cluster.logged("docker.log") == []
+        ), "no container lookup with an empty name"
+
+    @pytest.mark.integration
+    def test_the_log_copy_refuses_an_unknown_node_too(self, cluster: Cluster) -> None:
+        done = cluster.run("cp-logs-from-kind.sh", "out", STUB_NODE_WIDE_NAME="")
+
+        assert done.returncode == 1
+        assert "cannot tell which kind node" in done.stdout
+        assert cluster.logged("docker.log") == []
