@@ -64,12 +64,15 @@ done < <(kubectl -n "$NAMESPACE" get pods \
 
 # per-iteration harness logs of multi-iteration jobs (scripts/run-iterations.sh):
 # the final iteration's log is chao-test.log above; the earlier ones live here.
-# iter-N.first-failure.log ends in .log as well; iter-N.timing is the iteration's clock.
-if [ -d "$REPO_PATH/iterations" ]; then
-  mkdir -p "$CURRENT_DIR/artifacts/chao-test/iterations"
-  cp "$REPO_PATH/iterations/"*.log "$REPO_PATH/iterations/"*.timing \
-     "$CURRENT_DIR/artifacts/chao-test/iterations/" 2>/dev/null || true
-fi
+# iter-N.first-failure.log ends in .log as well; iter-N.timing is the iteration's
+# clock. A two-phase job (scripts/run-baseline.sh) writes iterations-eo/ and
+# iterations-alo/ beside it.
+for iterations_dir in "$REPO_PATH/iterations" "$REPO_PATH"/iterations-*; do
+  [ -d "$iterations_dir" ] || continue
+  target="$CURRENT_DIR/artifacts/chao-test/${iterations_dir##*/}"
+  mkdir -p "$target"
+  cp "$iterations_dir/"*.log "$iterations_dir/"*.timing "$target/" 2>/dev/null || true
+done
 
 # What this job tested and how each iteration went - in every bundle, green or not. A sample
 # is only worth something next to the build it ran against, and the numbers of the green

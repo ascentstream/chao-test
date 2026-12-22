@@ -92,3 +92,24 @@ def test_iteration_logs_are_exactly_iter_n_log(tmp_path) -> None:
         "iter-10.log",
     ]
     assert iteration_logs(tmp_path / "missing") == []
+
+
+@pytest.mark.integration
+def test_iteration_logs_are_found_in_phase_subdirectories(tmp_path) -> None:
+    # scripts/run-baseline.sh numbers its phases 1-3 and 4-6 in two directories
+    (tmp_path / "eo").mkdir()
+    (tmp_path / "alo").mkdir()
+    for name in (
+        "eo/iter-1.log",
+        "eo/iter-1.first-failure.log",
+        "alo/iter-4.log",
+        "alo/iter-6.log",
+        "other.txt",
+    ):
+        (tmp_path / name).write_text("", encoding="utf-8")
+
+    assert [p.name for p in iteration_logs(tmp_path)] == [
+        "iter-1.log",
+        "iter-4.log",
+        "iter-6.log",
+    ]

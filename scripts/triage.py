@@ -26,7 +26,7 @@ from itertools import chain
 from pathlib import Path
 
 import extract_metrics
-from chaolib import iteration_logs, read_text
+from chaolib import read_text
 from signatures import (
     HARNESS_OR_CLIENT,
     HIGH,
@@ -115,18 +115,14 @@ def broker_logs(root: Path) -> list[Path]:
 
 def harness_log_lines(root: Path, red: tuple[int, ...]) -> list[tuple[str, list[str]]]:
     """Harness logs in memory (they are small): those of the red iterations, or all of them."""
-    iterations = root / "chao-test" / "iterations"
     pod_log = root / "chao-test" / "chao-test.log"
+    by_number = {number: path for path, number in extract_metrics.harness_logs(root)}
     if red:
-        paths = [
-            iterations / f"iter-{number}.log"
-            for number in red
-            if (iterations / f"iter-{number}.log").is_file()
-        ]
+        paths = [by_number[n] for n in red if n in by_number]
         # a single-iteration job has no iterations/: its one log is the pod log
         paths = paths or [pod_log]
     else:
-        paths = iteration_logs(iterations)[::-1] + [pod_log]
+        paths = list(by_number.values())[::-1] + [pod_log]
     present = [(str(path.relative_to(root)), path) for path in paths if path.is_file()]
     return [(name, read_text(path).splitlines()) for name, path in present]
 

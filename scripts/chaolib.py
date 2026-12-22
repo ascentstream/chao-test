@@ -117,16 +117,18 @@ ITERATION_LOG = re.compile(r"iter-(\d+)\.log")
 
 
 def iteration_logs(directory: Path) -> list[Path]:
-    """The harness logs of a multi-iteration job, iterations/iter-N.log, in iteration order.
+    """The harness logs of a multi-iteration job, iter-N.log in iteration order - directly
+    in the directory or in its phase subdirectories (a two-phase job like
+    scripts/run-baseline.sh numbers them 1-3 and 4-6 in two directories).
 
-    Anything else that ends in .log next to them is not one: the watcher of the first failure
-    writes iter-N.first-failure.log into the same directory.
+    Anything else that ends in .log is not one: the watcher of the first failure writes
+    iter-N.first-failure.log into the same directory.
     """
     if not directory.is_dir():
         return []
     found = [
         (int(matched.group(1)), path)
-        for path in directory.iterdir()
+        for path in directory.rglob("iter-*.log")
         if (matched := ITERATION_LOG.fullmatch(path.name)) and path.is_file()
     ]
     return [path for _, path in sorted(found)]

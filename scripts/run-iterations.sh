@@ -20,8 +20,11 @@
 # iterations of the same job in mind.
 #
 # Usage: run-iterations.sh <test-name> <chaos-mesh-config>
-# Env:   REPO_PATH    repository root
-#        ITERATIONS   number of iterations, default 1
+# Env:   REPO_PATH       repository root
+#        ITERATIONS      number of iterations, default 1
+#        START_AT        first iteration number, default 1 (a second phase numbering its
+#                        iterations from 4 keeps its logs beside the first phase's)
+#        ITER_LOG_DIR    where the iteration logs go, default $REPO_PATH/iterations
 #        plus whatever run-chao-test.sh needs (MAIN_CLASS, SEND_MSG_COUNT, ...)
 set -u
 
@@ -29,10 +32,13 @@ REPO_PATH=${REPO_PATH:?REPO_PATH is required}
 TEST_NAME=${1:?usage: run-iterations.sh <test-name> <chaos-mesh-config>}
 CHAOS_CONFIG=${2:?usage: run-iterations.sh <test-name> <chaos-mesh-config>}
 ITERATIONS=${ITERATIONS:-1}
+START_AT=${START_AT:-1}
 CHAOS_NS=chaos-mesh
 APP_NS=pulsar-cluster
 WORKFLOW=asp-platform
-LOG_DIR="$REPO_PATH/iterations"
+LOG_DIR=${ITER_LOG_DIR:-$REPO_PATH/iterations}
+# shellcheck source=scripts/cluster-state.sh
+. "$REPO_PATH/scripts/cluster-state.sh"
 # The harness can log its first error with its last line, so the first-failure watcher may
 # have just started a copy (a second or two) when the iteration ends. This is how long the
 # end of an iteration waits for the watcher before stopping it.
@@ -67,41 +73,13 @@ cleanup_after_iteration() {
   echo "chaos objects left after cleanup: $left"
   kubectl -n "$APP_NS" delete pod chao-test --ignore-not-found --wait=true --timeout=120s
 
-  # !job-name: the platform's init Jobs (e.g. bookie-bk-init) leave a Completed
-  # pod behind that carries the cluster label but is never Ready.
-  echo "waiting up to 300s for the platform pods to be Ready again"
-  if ! kubectl -n "$APP_NS" wait pod -l 'cluster=pulsar-asp,!job-name' \
-      --for=condition=Ready --timeout=300s; then
-    echo "ERROR: the platform did not recover after iteration $failed_iteration"
-    kubectl -n "$APP_NS" get pods
-    return 1
-  fi
-  check_zookeeper_reachability "$failed_iteration" || return 1
+  wait_platform_ready "after iteration $failed_iteration" || return 1
   sleep 15
 }
 
-# A broker that can no longer reach ZooKeeper still passes the readiness probe
-# and keeps serving from memory, but it is not registered any more: every later
-# iteration would silently run against a cluster the scenario does not
-# describe. Seen with a network partition whose rules outlived the chaos.
-check_zookeeper_reachability() {
-  local pod pods
-  pods=$(kubectl -n "$APP_NS" get pods -l 'cluster=pulsar-asp,component=broker,!job-name' -o name)
-  for pod in $pods; do
-    pod=${pod#pod/}
-    # three short attempts: a broker that is still reconnecting needs a moment
-    if ! kubectl -n "$APP_NS" exec "$pod" -- bash -c \
-        'for i in 1 2 3; do timeout 3 bash -c "echo > /dev/tcp/pulsar-asp-zookeeper/2181" 2>/dev/null && exit 0; sleep 2; done; exit 1' \
-        >/dev/null 2>&1; then
-      echo "ERROR: $pod cannot open a TCP connection to ZooKeeper (pulsar-asp-zookeeper:2181) after iteration $1"
-      return 1
-    fi
-  done
-}
-
 VERDICTS=()
-for i in $(seq 1 "$ITERATIONS"); do
-  if [ "$i" -gt 1 ]; then
+for i in $(seq "$START_AT" $((START_AT + ITERATIONS - 1))); do
+  if [ "$i" -gt "$START_AT" ]; then
     echo "=== iteration $i/$ITERATIONS: cleaning up after iteration $((i - 1)) ($(date -u +%H:%M:%SZ)) ==="
     if ! cleanup_after_iteration "$((i - 1))"; then
       echo "iteration-summary: ${VERDICTS[*]} iter-$i=not-run (cleanup failed, see the ERROR line above)"
@@ -112,9 +90,14 @@ for i in $(seq 1 "$ITERATIONS"); do
   iteration_start=$(date +%s)
   echo "=== iteration $i/$ITERATIONS start ($(date -u +%H:%M:%SZ)) test=$TEST_NAME chaos=$CHAOS_CONFIG ==="
   # The bookie-stdout and force-GC helpers started by the first iteration keep
-  # running for the whole job; later iterations only create the test pod.
-  SKIP_HELPERS=0
-  [ "$i" -gt 1 ] && SKIP_HELPERS=1
+  # running for the whole job; later iterations only create the test pod. A phase
+  # that arrives with SKIP_HELPERS=1 (the second phase of scripts/run-baseline.sh)
+  # never starts them: the first phase's loops are still running.
+  if [ "$i" -eq "$START_AT" ] && [ "${SKIP_HELPERS:-0}" != "1" ]; then
+    SKIP_HELPERS=0
+  else
+    SKIP_HELPERS=1
+  fi
   export SKIP_HELPERS
   # A fresh consumer group per iteration. The topics are recreated from offset
   # 0, but a surviving group would bring its committed offsets back: KoP only

@@ -1,0 +1,317 @@
+/**
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ * http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+package com.ascentsream.tests.kop;
+
+import static com.ascentsream.tests.kop.common.Constants.DATA_ROOT_PATH;
+
+import com.ascentsream.tests.kop.common.DataUtil;
+import com.ascentsream.tests.kop.common.KafkaClientUtils;
+import com.ascentsream.tests.kop.common.PulsarClientUtils;
+import com.ascentsream.tests.kop.common.SetCheck;
+import com.ascentsream.tests.kop.common.TopicReset;
+import java.nio.file.Files;
+import java.nio.file.Paths;
+import java.time.Duration;
+import java.util.Arrays;
+import java.util.HashMap;
+import java.util.Map;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import org.apache.kafka.clients.admin.AdminClient;
+import org.apache.kafka.clients.consumer.ConsumerRecord;
+import org.apache.kafka.clients.consumer.ConsumerRecords;
+import org.apache.kafka.clients.consumer.KafkaConsumer;
+import org.apache.kafka.clients.consumer.OffsetAndMetadata;
+import org.apache.kafka.clients.producer.KafkaProducer;
+import org.apache.kafka.clients.producer.ProducerRecord;
+import org.apache.kafka.common.TopicPartition;
+import org.apache.kafka.common.errors.OutOfOrderSequenceException;
+import org.apache.kafka.common.errors.ProducerFencedException;
+import org.apache.kafka.common.errors.TimeoutException;
+import org.apache.pulsar.client.admin.PulsarAdmin;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
+/**
+ * Consume-process-produce, the Kafka Streams shape: read the input topic, transform, and write
+ * the output record and the consumed offset in ONE transaction - so a failure anywhere
+ * replays the input instead of duplicating the output. Nothing tested this path until now.
+ *
+ * <p>Phases in one run: feed the input topic with plain idempotent records, process them
+ * transactionally under whatever chaos is running ({@code sendOffsetsToTransaction} is the
+ * point), then verify the output topic with a fresh read_committed group: every input record
+ * that reached a committed transaction must appear exactly once, transformed; records of
+ * batches whose commit outcome stayed unknown are skipped and accounted, as in the
+ * exactly-once harness; nothing else may appear.
+ */
+public class ConsumeProcessProduceMessaging {
+
+    private static final Logger log = LoggerFactory.getLogger(ConsumeProcessProduceMessaging.class);
+    /** the transformation: output value = input value + this, so the check sees processing */
+    static final int TRANSFORM = 1_000_000;
+    private static final int ABORT_RETRY_MAX = 3;
+    private static final long VERIFY_IDLE_MS = 30_000;
+
+    public static void main(String[] args) throws Exception {
+        String bootstrapServers = System.getProperty("kafka.bootstrap.servers", "127.0.0.1:9092");
+        String topicStr = System.getProperty("topic", "streams-in,streams-out");
+        int msgCount = Integer.parseInt(System.getProperty("send.msg.count", "1000"));
+        int partitionNum = Integer.parseInt(System.getProperty("topic.partition", "10"));
+        String group = System.getProperty("kafka.group.id", "group-1");
+        String pulsarWebUrl = System.getProperty("pulsar.web.url", "http://pulsar-asp-proxy-headless:8080");
+        long maxWaitingTime = Long.parseLong(System.getProperty("max.waiting.time", String.valueOf(10 * 60)));
+
+        String[] topics = DataUtil.parseTopics(topicStr);
+        String inTopic = topics[0];
+        String outTopic = topics[1];
+        String fedFile = DATA_ROOT_PATH + "/chao_test/streams/fed.csv";
+        String outReceivedFile = DATA_ROOT_PATH + "/chao_test/streams/out-received.csv";
+        Files.createDirectories(Paths.get(fedFile).getParent());
+        Files.deleteIfExists(Paths.get(fedFile));
+        Files.deleteIfExists(Paths.get(outReceivedFile));
+
+        try (AdminClient kafkaAdmin = KafkaClientUtils.createKafkaAdmin(bootstrapServers);
+             PulsarAdmin pulsarAdmin = PulsarClientUtils.createPulsarAdmin(pulsarWebUrl)) {
+            TopicReset.recreate(TopicReset.viaKafkaAndPulsarAdmin(kafkaAdmin, pulsarAdmin),
+                    inTopic, partitionNum);
+            TopicReset.recreate(TopicReset.viaKafkaAndPulsarAdmin(kafkaAdmin, pulsarAdmin),
+                    outTopic, partitionNum);
+        }
+
+        int fed = feed(bootstrapServers, inTopic, msgCount, fedFile);
+        log.info("fed {} of {} input records ({} failed for good)", fed, msgCount, msgCount - fed);
+
+        ProcessResult processed =
+                process(bootstrapServers, group, inTopic, outTopic, fed, maxWaitingTime);
+
+        Map<String, Map<Integer, Long>> received = new HashMap<>();
+        AtomicInteger receivedTotal = new AtomicInteger();
+        long verifyStart = System.currentTimeMillis();
+        long lastRecordAt = System.currentTimeMillis();
+        StringBuilder csv = new StringBuilder("value,topic\n");
+        try (KafkaConsumer<String, Integer> consumer =
+                     KafkaClientUtils.getKafkaConsumer(bootstrapServers, group + "-verify", true)) {
+            consumer.subscribe(Arrays.asList(outTopic));
+            while (true) {
+                long waited = System.currentTimeMillis() - verifyStart;
+                if (waited > maxWaitingTime * 1000) {
+                    log.info("Waiting for {} s exceed {} s, will exit!", waited / 1000, maxWaitingTime);
+                    break;
+                }
+                ConsumerRecords<String, Integer> records = consumer.poll(Duration.ofMillis(500));
+                if (records.isEmpty()) {
+                    if (System.currentTimeMillis() - lastRecordAt >= VERIFY_IDLE_MS
+                            && receivedTotal.get() >= processed.committed) {
+                        break;
+                    }
+                    continue;
+                }
+                lastRecordAt = System.currentTimeMillis();
+                for (ConsumerRecord<String, Integer> record : records) {
+                    received.computeIfAbsent(record.topic(), __ -> new HashMap<>())
+                            .merge(record.value(), 1L, Long::sum);
+                    csv.append(record.value()).append(',').append(record.topic()).append('\n');
+                    receivedTotal.incrementAndGet();
+                }
+            }
+        }
+        DataUtil.writeStringToFile(csv.toString(), outReceivedFile);
+
+        SetCheck.Outcome outcome = SetCheck.compare(processed.committedCounts, received);
+        boolean accounted = processed.committed + processed.skipped == fed;
+        boolean checkSuc = outcome.ok() && accounted && receivedTotal.get() >= processed.committed;
+        log.info("number of fed records : {}", fed);
+        log.info("number of processed-and-committed records : {}", processed.committed);
+        log.info("number of skipped records (ambiguous commit) : {}", processed.skipped);
+        log.info("number of output records received : {}", receivedTotal.get());
+        outcome.missing().stream().limit(20)
+                .forEach(m -> log.warn("committed but missing in the output: {}", m));
+        outcome.duplicated().stream().limit(20)
+                .forEach(d -> log.warn("delivered twice in the output: {}", d));
+        outcome.foreign().stream().limit(20)
+                .forEach(f -> log.warn("in the output although never committed: {}", f));
+        if (!accounted) {
+            log.error("processor accounting: committed {} + skipped {} != fed {}",
+                    processed.committed, processed.skipped, fed);
+        }
+        log.info("sent msg : suc {}, failed {}, total {}.", processed.committed, processed.skipped, fed);
+        log.info("streams test end");
+        log.info("chao test result : {}.", checkSuc);
+    }
+
+    private static int feed(String bootstrapServers, String topic, int msgCount, String fedFile)
+            throws Exception {
+        StringBuilder csv = new StringBuilder("value,topic\n");
+        int fed = 0;
+        try (KafkaProducer<String, Integer> producer = KafkaClientUtils.getKafkaProducer(bootstrapServers)) {
+            for (int value = 1; value <= msgCount; value++) {
+                for (int attempt = 1; attempt <= 3; attempt++) {
+                    try {
+                        producer.send(new ProducerRecord<>(topic, "k-" + value, value))
+                                .get(30, TimeUnit.SECONDS);
+                        csv.append(value).append(',').append(topic).append('\n');
+                        fed++;
+                        break;
+                    } catch (Exception e) {
+                        log.warn("feed record {} attempt {}/3 failed: {}", value, attempt, e.getMessage());
+                    }
+                }
+            }
+        }
+        DataUtil.writeStringToFile(csv.toString(), fedFile);
+        return fed;
+    }
+
+    /** What the processing phase committed and skipped. */
+    static final class ProcessResult {
+        final Map<String, Map<Integer, Long>> committedCounts = new HashMap<>();
+        int committed;
+        int skipped;
+    }
+
+    /** The transactional producer of the processing phase, replaceable as a whole. */
+    private static final class TxnProducer {
+        private final String bootstrapServers;
+        private final String transactionalId;
+        KafkaProducer<String, Integer> producer;
+
+        TxnProducer(String bootstrapServers) {
+            this.bootstrapServers = bootstrapServers;
+            this.transactionalId = "streams-" + System.currentTimeMillis();
+            this.producer = KafkaClientUtils.getKafkaProducer(bootstrapServers, transactionalId);
+            this.producer.initTransactions();
+        }
+
+        /** true when the record's transaction committed, false when its outcome stayed unknown. */
+        boolean processOne(ConsumerRecord<String, Integer> record, String outTopic,
+                           KafkaConsumer<String, Integer> consumer) {
+            for (int round = 1; round <= 5; round++) {
+                try {
+                    producer.beginTransaction();
+                    producer.send(new ProducerRecord<>(outTopic, record.key(), record.value() + TRANSFORM))
+                            .get(10, TimeUnit.SECONDS);
+                    Map<TopicPartition, OffsetAndMetadata> offsets = new HashMap<>();
+                    offsets.put(new TopicPartition(record.topic(), record.partition()),
+                            new OffsetAndMetadata(record.offset() + 1));
+                    producer.sendOffsetsToTransaction(offsets, consumer.groupMetadata());
+                    producer.commitTransaction();
+                    return true;
+                } catch (ProducerFencedException | OutOfOrderSequenceException e) {
+                    log.warn("processor fenced (round {}), recreating the producer and retrying", round, e);
+                    recreate();
+                } catch (TimeoutException e) {
+                    // ambiguous: the EndTxn may still complete broker-side. Do not resend -
+                    // a duplicate output would be this test's own making.
+                    log.error("commit of one record timed out, outcome unknown, skip it", e);
+                    return false;
+                } catch (Exception e) {
+                    log.warn("process one record error (round {}), aborting and retrying", round, e);
+                    abortOrRecreate();
+                }
+            }
+            log.error("giving up on one input record after repeated failures, skip it");
+            return false;
+        }
+
+        void abortOrRecreate() {
+            for (int retry = 1; retry <= ABORT_RETRY_MAX; retry++) {
+                try {
+                    producer.abortTransaction();
+                    return;
+                } catch (TimeoutException e) {
+                    log.warn("abortTransaction timed out, retry {}/{}", retry, ABORT_RETRY_MAX);
+                } catch (ProducerFencedException | OutOfOrderSequenceException e) {
+                    recreate();
+                    return;
+                } catch (Exception e) {
+                    log.warn("abortTransaction error, recreating the producer", e);
+                    recreate();
+                    return;
+                }
+            }
+            recreate();
+        }
+
+        void recreate() {
+            try {
+                producer.close(Duration.ofSeconds(30));
+            } catch (Exception e) {
+                log.warn("close producer error", e);
+            }
+            // under chaos the coordinator can be unreachable for a moment: a fresh
+            // InitProducerId is retried, not turned into the end of the run. The id stays
+            // the same: a stable id is what makes InitProducerId bump the epoch and fence
+            // any zombie of this producer.
+            for (int attempt = 1; attempt <= 5; attempt++) {
+                producer = KafkaClientUtils.getKafkaProducer(bootstrapServers, transactionalId);
+                try {
+                    producer.initTransactions();
+                    return;
+                } catch (Exception e) {
+                    log.error("initTransactions after recreate attempt {}/5 failed", attempt, e);
+                    try {
+                        Thread.sleep(1000);
+                    } catch (InterruptedException ie) {
+                        Thread.currentThread().interrupt();
+                        break;
+                    }
+                }
+            }
+            throw new IllegalStateException("cannot recreate the transactional producer");
+        }
+
+        void close() {
+            producer.close(Duration.ofSeconds(30));
+        }
+    }
+
+    private static ProcessResult process(String bootstrapServers, String group,
+                                         String inTopic, String outTopic, int fed,
+                                         long maxWaitingTime) {
+        ProcessResult result = new ProcessResult();
+        TxnProducer producer = new TxnProducer(bootstrapServers);
+        try (KafkaConsumer<String, Integer> consumer =
+                     KafkaClientUtils.getKafkaConsumer(bootstrapServers, group, true)) {
+            consumer.subscribe(Arrays.asList(inTopic));
+            long start = System.currentTimeMillis();
+            while (result.committed + result.skipped < fed) {
+                long waited = System.currentTimeMillis() - start;
+                if (waited > maxWaitingTime * 1000) {
+                    log.info("Waiting for {} s exceed {} s, will exit!", waited / 1000, maxWaitingTime);
+                    log.error("processor wedge: accounted {}/{} messages",
+                            result.committed + result.skipped, fed);
+                    break;
+                }
+                ConsumerRecords<String, Integer> records = consumer.poll(Duration.ofMillis(500));
+                if (records.isEmpty()) {
+                    continue;
+                }
+                for (ConsumerRecord<String, Integer> record : records) {
+                    if (producer.processOne(record, outTopic, consumer)) {
+                        result.committedCounts.computeIfAbsent(outTopic, __ -> new HashMap<>())
+                                .merge(record.value() + TRANSFORM, 1L, Long::sum);
+                        result.committed++;
+                    } else {
+                        result.skipped++;
+                    }
+                }
+                log.info("processed {}/{} input records (committed {}, skipped {})",
+                        result.committed + result.skipped, fed, result.committed, result.skipped);
+            }
+        } finally {
+            producer.close();
+        }
+        return result;
+    }
+}

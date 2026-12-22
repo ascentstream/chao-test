@@ -1,0 +1,44 @@
+# Transaction timeout lane: cut the test pod off from the brokers for longer than the
+# transaction timeout (transaction.timeout.ms = 10000 in the harness producer), so the
+# transactions standing open at that moment are aborted BY THE COORDINATOR on its timeout
+# path - not by the client, which cannot reach anything. That broker-side path
+# (TransactionStateManager's timeout handling; asp-kop d162c3eda, 175b4229d touch it) was
+# never exercised by the sampling scenarios: every other lane aborts from the client side.
+#
+# The verdicts that matter afterwards: the harness's own recovery (a fenced/aborted producer
+# must recover and finish its budget) and the read_committed consumer, which may not stay
+# blocked behind the last stable offset - the timeout-abort markers are what advance it.
+# A HIT is red; the scenario is deterministic (25s > 10s timeout) and runs every cycle.
+apiVersion: chaos-mesh.org/v1alpha1
+kind: Workflow
+metadata:
+  name: asp-platform
+spec:
+  entry: entry
+  templates:
+    - name: entry
+      templateType: Serial
+      children:
+        - isolate-test-pod
+    # one partition, sized from the harness's own settings: 10s transaction timeout, 25s
+    # isolation leaves three full timeouts for the coordinator to act on
+    - name: isolate-test-pod
+      deadline: 25s
+      templateType: NetworkChaos
+      networkChaos:
+        action: partition
+        direction: both
+        mode: all
+        selector:
+          namespaces:
+            - pulsar-cluster
+          labelSelectors:
+            app: chao-test
+        target:
+          mode: all
+          selector:
+            namespaces:
+              - pulsar-cluster
+            labelSelectors:
+              cluster: pulsar-asp
+              component: broker

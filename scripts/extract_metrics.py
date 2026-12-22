@@ -91,10 +91,21 @@ WEDGE_LINE = r"producer wedge: accounted (\d+)/(\d+) messages"
 BUDGET_LINE = r"Waiting for (\d+) s exceed (\d+) s, will exit!"
 
 
+# the harnesses whose runs can end with a producer that stopped for good, and that print
+# the producer-wedge line when it happens (scripts/triage.py keys on it)
+WEDGE_HARNESSES = ("exactly-once", "streams-eos", "interleave-eos")
+
+
 def harness_of(log_text: str) -> str:
     """Which of the harnesses printed the log, from the wording of its final report."""
     if "exactly once test end" in log_text:
         return "exactly-once"
+    if "streams test end" in log_text:
+        return "streams-eos"
+    if "interleave test end" in log_text:
+        return "interleave-eos"
+    if "replay durability test end" in log_text:
+        return "replay"
     if "sent offset is sequence" in log_text:
         return "idempotence"
     if "sent offset is increasing" in log_text:
@@ -161,13 +172,20 @@ def delivery_report(log_text: str, harness: str) -> dict[str, Any]:
         r"redelivery-report: duplicates=(\d+), regressions=(\d+)", log_text
     )
     received = last_match(
-        r"received msg count (\d+)|number of successful consumption : (\d+)", log_text
+        r"received msg count (\d+)|number of successful consumption : (\d+)"
+        r"|number of replayed messages : (\d+)",
+        log_text,
     )
     return {
         "total": (
             _int(sent, 3)
             if sent
-            else last_int(r"number of original messages : (\d+)", log_text)
+            else _either(
+                last_match(
+                    r"number of original messages : (\d+)|number of committed messages : (\d+)",
+                    log_text,
+                )
+            )
         ),
         "sent": (
             _int(sent, 1)
@@ -182,12 +200,14 @@ def delivery_report(log_text: str, harness: str) -> dict[str, Any]:
         "unexpected": len(
             re.findall(r"unexpected data \(outside produced universe\)", log_text)
         ),
-        # a wedged producer is only a concept of the exactly-once harness
-        "wedge": True if wedge else (False if harness == "exactly-once" else None),
-        # harnesses before the recovery report only said that the budget was gone
+        # a wedged producer is a concept of the transactional harnesses; the wedge line
+        # itself is evidence whatever the harness, the False is only asserted where the
+        # concept exists
+        "wedge": True if wedge else (False if harness in WEDGE_HARNESSES else None),
+        # every known harness prints this line when its waiting budget runs out
         "budget_exhausted": (
             None
-            if harness != "exactly-once"
+            if harness == "unknown"
             else last_match(BUDGET_LINE, log_text) is not None
         ),
         "accounted": _int(wedge, 1),
@@ -249,11 +269,16 @@ def iteration_number(path: Path) -> int:
 
 def harness_logs(root: Path) -> list[tuple[Path, int]]:
     """The harness logs below an artifacts root with their iteration numbers: every
-    iterations/iter-N.log, or - for a job that predates scripts/run-iterations.sh - its pod log.
+    iter-N.log of the job - directly in iterations/, or in the phase directories a
+    two-phase job (scripts/run-baseline.sh) writes beside it - or, for a job that
+    predates scripts/run-iterations.sh, its pod log.
     """
-    iterations = iteration_logs(root / "chao-test" / "iterations")
-    if iterations:
-        return [(log, iteration_number(log)) for log in iterations]
+    found: list[tuple[Path, int]] = []
+    for directory in sorted((root / "chao-test").glob("iterations*")):
+        if directory.is_dir():
+            found += [(log, iteration_number(log)) for log in iteration_logs(directory)]
+    if found:
+        return sorted(found, key=lambda item: item[1])
     pod_log = root / "chao-test" / "chao-test.log"
     return [(pod_log, 1)] if pod_log.is_file() else []
 

@@ -139,6 +139,24 @@ public class DataUtil {
     }
 
     /**
+     * Writes whole file content (creating parent directories), for results that are built in
+     * memory rather than drained from a queue.
+     */
+    public static void writeStringToFile(String content, String fileName) throws IOException {
+        Path pathToFile = Paths.get(fileName);
+        if (!Files.exists(pathToFile)) {
+            Files.createDirectories(pathToFile.getParent());
+        }
+        try (BufferedWriter writer = new BufferedWriter(new FileWriter(fileName))) {
+            writer.write(content);
+            log.info("write file {} success.", fileName);
+        } catch (IOException e) {
+            log.error("write file {} error.", fileName, e);
+            throw e;
+        }
+    }
+
+    /**
      * Check if data is lost.
      *
      * @param originMsgFile [key , value ]

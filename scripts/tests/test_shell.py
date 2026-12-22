@@ -31,6 +31,7 @@ case "$*" in
     echo "sha1  /pulsar/protocols/pulsar-protocol-handler-kafka-4.0.15.0.nar";;
   "-n chaos-mesh delete workflow asp-platform"*) exit 0;;
   "-n chaos-mesh get podchaos,networkchaos,stresschaos,iochaos --no-headers") exit 0;;
+  "-n pulsar-cluster delete pod -l cluster=pulsar-asp,component=broker") exit 0;;
   "-n pulsar-cluster delete pod chao-test"*) exit 0;;
   "-n pulsar-cluster wait pod -l cluster=pulsar-asp,!job-name --for=condition=Ready --timeout=300s")
     exit "${STUB_WAIT_RC:-0}";;
@@ -73,9 +74,15 @@ esac
 
 RUN_CHAO_TEST = r"""#!/usr/bin/env bash
 # the stub of the harness launcher: counts its calls and leaves the pod's output behind
-echo "run SKIP_HELPERS=$SKIP_HELPERS GROUP_ID=$GROUP_ID" >> "$STUB_DIR/calls.log"
+echo "run SKIP_HELPERS=$SKIP_HELPERS GROUP_ID=$GROUP_ID MAIN_CLASS=$MAIN_CLASS TOPIC=$TOPIC" >> "$STUB_DIR/calls.log"
 runs=$(wc -l < "$STUB_DIR/calls.log" | tr -d ' ')
-if [ "$runs" = "${STUB_FAIL_AT:-}" ]; then
+if [ "${MAIN_CLASS:-}" = "com.ascentsream.tests.kop.ReplayConsumerMessaging" ]; then
+  if [ -n "${STUB_REPLAY_FAIL:-}" ]; then
+    echo "chao test result : false." > "$STUB_DIR/pod.log"
+  else
+    echo "chao test result : true." > "$STUB_DIR/pod.log"
+  fi
+elif [ "$runs" = "${STUB_FAIL_AT:-}" ]; then
   printf '%s\n' "[2026-12-22 06:38:40,000][main][INFO]- working" \
     "[2026-12-22 06:38:41,000][txn-send-worker][ERROR][com.ascentsream.tests.kop.task.ProducerTransactionTask:162]- send batch 465 error" \
     "[2026-12-22 06:38:47,500][main][INFO]- chao test result : false." > "$STUB_DIR/pod.log"
@@ -117,6 +124,9 @@ class Cluster:
         self.copy_real("run-iterations.sh")
         self.copy_real("first-failure-watch.sh")
         self.copy_real("cp-logs-from-kind.sh")
+        self.copy_real("cluster-state.sh")
+        self.copy_real("run-durability.sh")
+        self.copy_real("run-baseline.sh")
         for tool in (
             "build-info.sh",
             "extract_metrics.py",
@@ -358,7 +368,7 @@ class TestRunIterations:
         assert done.returncode == 0
         assert cluster.count("kube.log", "delete") == 0
         assert cluster.count("kube.log", "wait pod") == 0
-        assert cluster.logged("calls.log")[0].endswith("GROUP_ID=group-1")
+        assert "GROUP_ID=group-1" in cluster.logged("calls.log")[0].split()
 
     @pytest.mark.integration
     def test_a_platform_that_does_not_recover_stops_the_job_with_its_own_exit_code(
@@ -628,3 +638,126 @@ class TestSecondRead:
         assert done.returncode == 1
         assert "cannot tell which kind node" in done.stdout
         assert cluster.logged("docker.log") == []
+
+
+def calls_of(cluster: Cluster, main_class: str) -> list:
+    return [
+        line
+        for line in cluster.logged("calls.log")
+        if f"MAIN_CLASS={main_class}" in line
+    ]
+
+
+class TestRunDurability:
+    def test_green_produce_then_cold_restart_then_green_replay(
+        self, cluster: Cluster
+    ) -> None:
+        done = cluster.run(
+            "run-durability.sh", "eo-chaos-durability", "deploy/chaos-mesh/x.yaml"
+        )
+
+        assert done.returncode == 0, done.stderr
+        assert "durability-summary: produce=true replay=true" in done.stdout
+        # the brokers were restarted between the phases, after the chaos was dropped
+        kube = cluster.logged("kube.log")
+        restart = next(
+            i
+            for i, call in enumerate(kube)
+            if "delete pod -l cluster=pulsar-asp,component=broker" in call
+        )
+        assert any("delete workflow asp-platform" in call for call in kube[:restart])
+        assert any(
+            "wait pod -l cluster=pulsar-asp,!job-name" in call
+            for call in kube[restart:]
+        )
+        # phase 2 runs the replay main with its own group, after the produce phase
+        [replay] = calls_of(
+            cluster, "com.ascentsream.tests.kop.ReplayConsumerMessaging"
+        )
+        assert "GROUP_ID=group-replay" in replay
+        assert calls_of(cluster, "stub.Main"), "phase 1 ran the job's own main class"
+        assert cluster.logged("calls.log").index(replay) > 0
+        runs = cluster.repo / "iterations"
+        assert (runs / "iter-1.log").is_file() and (runs / "iter-2.log").is_file()
+        assert (runs / "iter-1.timing").is_file() and (runs / "iter-2.timing").is_file()
+        assert "chao test result : true" in (runs / "iter-1.log").read_text(
+            encoding="utf-8"
+        )
+
+    def test_a_red_produce_phase_leaves_the_cluster_for_the_forensics(
+        self, cluster: Cluster
+    ) -> None:
+        done = cluster.run(
+            "run-durability.sh",
+            "eo-chaos-durability",
+            "deploy/x.yaml",
+            STUB_FAIL_AT="1",
+        )
+
+        assert done.returncode == 1
+        assert "durability-summary: produce=false replay=not-run" in done.stdout
+        assert (
+            calls_of(cluster, "com.ascentsream.tests.kop.ReplayConsumerMessaging") == []
+        )
+        assert not any(
+            "delete pod -l cluster=pulsar-asp,component=broker" in call
+            for call in cluster.logged("kube.log")
+        )
+
+    def test_a_red_replay_is_a_red_job(self, cluster: Cluster) -> None:
+        done = cluster.run(
+            "run-durability.sh",
+            "eo-chaos-durability",
+            "deploy/x.yaml",
+            STUB_REPLAY_FAIL="1",
+        )
+
+        assert done.returncode == 1
+        assert "durability-summary: produce=true replay=false" in done.stdout
+        assert "chao test result : false" in (
+            cluster.repo / "iterations/iter-2.log"
+        ).read_text(encoding="utf-8")
+
+
+class TestRunBaseline:
+    def test_both_phases_run_against_the_one_cluster(self, cluster: Cluster) -> None:
+        done = cluster.run(
+            "run-baseline.sh", "baseline", "deploy/chaos-mesh/no-chaos.yaml"
+        )
+
+        assert done.returncode == 0, done.stderr
+        assert "baseline-summary: eo=true alo=true" in done.stdout
+        eo = calls_of(cluster, "com.ascentsream.tests.kop.ExactlyOnceMessaging")
+        alo = calls_of(cluster, "com.ascentsream.tests.kop.AtLeastOnceMessaging")
+        assert [c.split()[1] for c in eo] == [
+            "SKIP_HELPERS=0",
+            "SKIP_HELPERS=1",
+            "SKIP_HELPERS=1",
+        ], "the helper loops run in the first iteration of the whole job"
+        assert [c.split()[1] for c in alo] == [
+            "SKIP_HELPERS=1"
+        ] * 3, "helpers run once per job"
+        assert "GROUP_ID=group-1" in eo[0] and "GROUP_ID=group-3" in eo[2]
+        assert (
+            "GROUP_ID=group-4" in alo[0] and "GROUP_ID=group-6" in alo[2]
+        ), "the second phase numbers its iterations from 4"
+        assert all("TOPIC=at-least-once" in call for call in alo)
+        assert all("TOPIC=transaction-1,transaction-2" in call for call in eo)
+        # the phases' logs survive side by side, six in all
+        kept = sorted(
+            p.name
+            for p in cluster.repo.glob("iterations-*/iter-*.log")
+            if not p.name.endswith(".first-failure.log")
+        )
+        assert kept == [f"iter-{n}.log" for n in range(1, 7)]
+        assert "iteration-summary: iter-1=true iter-2=true iter-3=true" in done.stdout
+        assert "iteration-summary: iter-4=true iter-5=true iter-6=true" in done.stdout
+
+    def test_a_red_eo_phase_skips_the_alo_phase(self, cluster: Cluster) -> None:
+        done = cluster.run(
+            "run-baseline.sh", "baseline", "deploy/x.yaml", STUB_FAIL_AT="2"
+        )
+
+        assert done.returncode == 1
+        assert "baseline-summary: eo=false alo=not-run" in done.stdout
+        assert calls_of(cluster, "com.ascentsream.tests.kop.AtLeastOnceMessaging") == []

@@ -108,11 +108,11 @@ BUDGET_LINE = (
 
 @pytest.mark.unit
 def test_running_out_of_the_waiting_budget_is_recorded() -> None:
-    # harnesses before the recovery report only said that the budget was gone
+    # every known harness prints this line when its budget is gone; an unknown log says nothing
     spent = extract_metrics.parse_iteration(EO_LOG + BUDGET_LINE)
     assert spent["budget_exhausted"] is True
     assert extract_metrics.parse_iteration(EO_LOG)["budget_exhausted"] is False
-    assert extract_metrics.parse_iteration(ALO_LOG)["budget_exhausted"] is None
+    assert extract_metrics.parse_iteration(ALO_LOG)["budget_exhausted"] is False
 
 
 @pytest.mark.unit
@@ -130,6 +130,57 @@ def test_at_least_once_iteration_keeps_the_fields_its_harness_prints() -> None:
     assert (m["sent"], m["received"]) == (50000, 50000)
     assert m["send_failures"] == 0, "a log without failure lines reports zero failures"
     assert m["total"] is None, "and None for what the log does not say"
+
+
+STREAMS_LOG = """[2026-12-22 07:10:00,000][main][INFO]- fed 1000 of 1000
+[2026-12-22 07:10:05,000][main][INFO]- streams test end
+[2026-12-22 07:10:06,000][main][INFO]- sent msg : suc 998, failed 2, total 1000.
+[2026-12-22 07:10:07,000][main][INFO]- chao test result : true.
+"""
+
+INTERLEAVE_LOG = """[2026-12-22 07:20:00,000][main][INFO]- interleave test end
+[2026-12-22 07:20:01,000][main][ERROR][com.ascentsream.tests.kop.InterleavedProducersMessaging:1]- producer wedge: accounted 500/666 messages
+[2026-12-22 07:20:02,000][main][INFO]- chao test result : false.
+"""
+
+REPLAY_LOG = """[2026-12-22 07:30:00,000][main][INFO]- number of committed messages : 2000
+[2026-12-22 07:30:01,000][main][INFO]- number of replayed messages : 1998
+[2026-12-22 07:30:02,000][main][INFO]- replay check (cold restart durability) : false
+[2026-12-22 07:30:03,000][main][INFO]- replay durability test end
+[2026-12-22 07:30:04,000][main][INFO]- chao test result : false.
+"""
+
+
+@pytest.mark.unit
+def test_the_streams_and_interleave_runs_are_known_harnesses() -> None:
+    streams = extract_metrics.parse_iteration(STREAMS_LOG)
+    assert (streams["harness"], streams["verdict"]) == ("streams-eos", True)
+    assert (streams["sent"], streams["skipped"], streams["total"]) == (998, 2, 1000)
+    interleave = extract_metrics.parse_iteration(INTERLEAVE_LOG)
+    assert (interleave["harness"], interleave["verdict"]) == ("interleave-eos", False)
+    assert interleave["wedge"] is True
+    assert (interleave["accounted"], interleave["agreed"]) == (500, 666)
+
+
+@pytest.mark.unit
+def test_a_replay_run_counts_committed_and_replayed_messages() -> None:
+    replay = extract_metrics.parse_iteration(REPLAY_LOG)
+    assert (replay["harness"], replay["verdict"]) == ("replay", False)
+    assert (replay["total"], replay["received"]) == (2000, 1998)
+    assert replay["wedge"] is None, "a replay has no producer to wedge"
+
+
+@pytest.mark.unit
+def test_running_out_of_budget_is_recorded_for_every_known_harness() -> None:
+    budget = "[2026-12-22 07:30:05,000][main][INFO]- Waiting for 602 s exceed 600 s, will exit!"
+    assert (
+        extract_metrics.parse_iteration(STREAMS_LOG + budget + "\n")["budget_exhausted"]
+        is True
+    )
+    assert extract_metrics.parse_iteration(ALO_LOG)["budget_exhausted"] is False
+    assert (
+        extract_metrics.parse_iteration("no harness here\n")["budget_exhausted"] is None
+    )
 
 
 @pytest.mark.unit
@@ -227,3 +278,23 @@ def test_collect_falls_back_to_the_pod_log_of_a_single_iteration_job(tmp_path) -
     assert [r["iteration"] for r in records] == [1]
     assert records[0]["send_failures"] == 3
     assert (tmp_path / "artifacts" / "metrics" / "iter-1.json").is_file()
+
+
+@pytest.mark.integration
+def test_collect_reads_both_directories_of_a_two_phase_job(tmp_path) -> None:
+    # scripts/run-baseline.sh: iterations-eo/iter-{1,2,3}.log and
+    # iterations-alo/iter-{4,5,6}.log beside each other
+    for number, log in ((1, ALO_LOG), (4, EO_LOG)):
+        phase = (
+            tmp_path
+            / "artifacts"
+            / "chao-test"
+            / ("iterations-eo" if number == 1 else "iterations-alo")
+        )
+        phase.mkdir(parents=True)
+        (phase / f"iter-{number}.log").write_text(log, encoding="utf-8")
+
+    records = extract_metrics.collect(str(tmp_path / "artifacts"))
+
+    assert [r["iteration"] for r in records] == [1, 4]
+    assert [r["harness"] for r in records] == ["at-least-once", "exactly-once"]

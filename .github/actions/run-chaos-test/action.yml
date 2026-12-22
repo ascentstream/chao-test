@@ -19,6 +19,14 @@ inputs:
     description: 'Test iterations to run against the one deployed cluster (fail-fast)'
     required: false
     default: '1'
+  runner-script:
+    description: |
+      The runner script to execute instead of scripts/run-iterations.sh, with the same two
+      arguments (test-name, chaos-mesh-config). The multi-phase lanes use their own:
+      scripts/run-durability.sh (produce, cold restart, replay) and scripts/run-baseline.sh
+      (both baselines in one job).
+    required: false
+    default: 'scripts/run-iterations.sh'
 
 runs:
   using: 'composite'
@@ -99,9 +107,10 @@ runs:
     - name: Run chaos test (${{ inputs.test-name }}) x${{ inputs.iterations }}
       # One deployed cluster serves ITERATIONS test iterations, each with its
       # own chaos workflow and verdict; the job fails fast on the first failing
-      # one (scripts/run-iterations.sh).
+      # one (scripts/run-iterations.sh). The multi-phase lanes bring their own
+      # runner script through the runner-script input.
       run: >-
-        ${{ inputs.repo-path }}/scripts/run-iterations.sh
+        ${{ inputs.repo-path }}/${{ inputs.runner-script }}
         "${{ inputs.test-name }}" "${{ inputs.chaos-mesh-config }}"
       env:
         ITERATIONS: ${{ inputs.iterations }}

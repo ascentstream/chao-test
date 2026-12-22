@@ -105,27 +105,10 @@ jobs:
             chaos-mesh-config: "deploy/chaos-mesh/chaos-mesh-network-partition.yaml",
             extra-opts: "-DCHAO_COMPACTION_FODDER=true"
           },
-          {
-            name: "alo-chaos-network-delay",
-            chaos-mesh-config: "deploy/chaos-mesh/chaos-mesh-network-delay.yaml",
-            extra-opts: "-DCHAO_COMPACTION_FODDER=true"
-          },
-          {
-            name: "alo-chaos-network-loss",
-            chaos-mesh-config: "deploy/chaos-mesh/chaos-mesh-network-loss.yaml",
-            extra-opts: "-DCHAO_COMPACTION_FODDER=true"
-          },
-          {
-            name: "alo-chaos-network-corrupt",
-            chaos-mesh-config: "deploy/chaos-mesh/chaos-mesh-network-corrupt.yaml",
-            extra-opts: "-DCHAO_COMPACTION_FODDER=true"
-          },
-          {
-            name: "alo-chaos-network-bandwidth",
-            chaos-mesh-config: "deploy/chaos-mesh/chaos-mesh-network-bandwidth.yaml",
-            extra-opts: "-DCHAO_COMPACTION_FODDER=true",
-            send-msg-count: 80000
-          },
+          
+          
+          
+          
           #          chaos-io is not effective, comment it out temporarily
           #          {
           #            name: "alo-chaos-io-delay",
@@ -135,12 +118,7 @@ jobs:
           #            name: "alo-chaos-io-fault",
           #            chaos-mesh-config: "deploy/chaos-mesh/chaos-mesh-io-fault.yaml"
           #          },
-          {
-            name: "alo-chaos-stress",
-            chaos-mesh-config: "deploy/chaos-mesh/chaos-mesh-stress.yaml",
-            extra-opts: "-DCHAO_COMPACTION_FODDER=true",
-            send-msg-count: 60000
-          },
+          
           {
             name: "alo-chaos-mix",
             chaos-mesh-config: "deploy/chaos-mesh/chaos-mesh-mix-chaos.yaml",
@@ -205,6 +183,178 @@ jobs:
           name: metrics-${{ matrix.test.name }}
           path: metrics-${{ matrix.test.name }}.zip
           if-no-files-found: ignore
+  alo-chao-low:
+    needs: build
+    # The five ALO twins with no finding in ~160 cycles, each with an EOS twin in
+    # eo-chao: they ride along every 10th attempt instead of every cycle, which
+    # keeps the regular cycle at 18 test jobs and the baseline attempts at 19
+    # (the free plan runs 20 concurrently).
+    if: ${{ github.event_name != 'workflow_dispatch' && contains(',5,15,25,35,45,', format(',{0},', github.run_attempt)) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      REPO_PATH: ${{ github.workspace }}
+      AS_PLATFORM_IMAGE_TAG: chao-test-latest
+      REGISTRY_USERNAME: ${{ secrets.ASCENTSTREAM_DOCKER_USERNAME }}
+      REGISTRY_PASSWORD: ${{ secrets.ASCENTSTREAM_DOCKER_PASSWORD }}
+      KAFKA_BOOTSTRAP_SERVERS: pulsar-asp-broker-headless:9092
+      # 50000 unless the entry needs a longer test to cover its chaos program
+      SEND_MSG_COUNT: ${{ matrix.test.send-msg-count || 50000 }}
+      TOPIC_PARTITION: 10
+      MAX_WAITING_TIME: 600
+      ITERATIONS: 3
+      EXTRA_JVM_OPTS: ${{ matrix.test.extra-opts || '' }}
+
+    strategy:
+      fail-fast: false
+      matrix:
+        test: [
+          {
+            name: "alo-chaos-network-delay",
+            chaos-mesh-config: "deploy/chaos-mesh/chaos-mesh-network-delay.yaml",
+            extra-opts: "-DCHAO_COMPACTION_FODDER=true"
+          },
+          {
+            name: "alo-chaos-network-loss",
+            chaos-mesh-config: "deploy/chaos-mesh/chaos-mesh-network-loss.yaml",
+            extra-opts: "-DCHAO_COMPACTION_FODDER=true"
+          },
+          {
+            name: "alo-chaos-network-corrupt",
+            chaos-mesh-config: "deploy/chaos-mesh/chaos-mesh-network-corrupt.yaml",
+            extra-opts: "-DCHAO_COMPACTION_FODDER=true"
+          },
+          {
+            name: "alo-chaos-network-bandwidth",
+            chaos-mesh-config: "deploy/chaos-mesh/chaos-mesh-network-bandwidth.yaml",
+            extra-opts: "-DCHAO_COMPACTION_FODDER=true",
+            send-msg-count: 80000
+          },
+          {
+            name: "alo-chaos-stress",
+            chaos-mesh-config: "deploy/chaos-mesh/chaos-mesh-stress.yaml",
+            extra-opts: "-DCHAO_COMPACTION_FODDER=true",
+            send-msg-count: 60000
+          }
+        ]
+
+    steps:
+      - name: Warm up github.com connectivity
+        run: |
+          for i in 1 2 3 4 5; do
+            code=$(curl -s -o /dev/null -w '%{http_code}' --connect-timeout 10 https://github.com || true)
+            if [ -n "$code" ] && [ "$code" != "000" ]; then
+              echo "github.com reachable (HTTP $code)"; exit 0
+            fi
+            echo "github.com unreachable (attempt $i, code=$code), retrying in 15s"; sleep 15
+          done
+          echo "still unreachable after 5 attempts; proceeding to checkout anyway"
+
+      - name: Checkout chao-test codebase
+        uses: actions/checkout@v4
+
+      - name: Download chao-test image
+        uses: actions/download-artifact@v4
+        with:
+          name: chao-test-image
+          path: /tmp
+      - uses: ./.github/actions/run-chaos-test
+        with:
+          test-name: ${{ matrix.test.name }}
+          chaos-mesh-config: ${{ matrix.test.chaos-mesh-config }}
+          repo-path: ${{ env.REPO_PATH }}
+          iterations: ${{ env.ITERATIONS }}
+
+      - name: package reports
+        if: always()
+        env:
+          ARTIFACT_MODE: ${{ job.status == 'success' && 'slim' || 'full' }}
+          CHAO_TEST_COMMIT: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: ${{ env.REPO_PATH }}/scripts/collect-artifacts.sh "${{ matrix.test.name }}"
+
+      - uses: actions/upload-artifact@v4
+        name: upload reports
+        if: always()
+        with:
+          name: artifacts-${{ matrix.test.name }}
+          path: artifacts-${{ matrix.test.name }}.zip
+
+      - uses: actions/upload-artifact@v4
+        name: upload metrics
+        if: always()
+        with:
+          name: metrics-${{ matrix.test.name }}
+          path: metrics-${{ matrix.test.name }}.zip
+          if-no-files-found: ignore
+
+  eo-durability:
+    needs: build
+    if: ${{ github.event_name != 'workflow_dispatch' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      REPO_PATH: ${{ github.workspace }}
+      AS_PLATFORM_IMAGE_TAG: chao-test-latest
+      REGISTRY_USERNAME: ${{ secrets.ASCENTSTREAM_DOCKER_USERNAME }}
+      REGISTRY_PASSWORD: ${{ secrets.ASCENTSTREAM_DOCKER_PASSWORD }}
+      KAFKA_BOOTSTRAP_SERVERS: pulsar-asp-broker-headless:9092
+      SEND_MSG_COUNT: 1000
+      TOPIC: transaction-1,transaction-2
+      TOPIC_PARTITION: 10
+      MAX_WAITING_TIME: 600
+      MAIN_CLASS: com.ascentsream.tests.kop.ExactlyOnceMessaging
+
+    steps:
+      - name: Warm up github.com connectivity
+        run: |
+          for i in 1 2 3 4 5; do
+            code=$(curl -s -o /dev/null -w '%{http_code}' --connect-timeout 10 https://github.com || true)
+            if [ -n "$code" ] && [ "$code" != "000" ]; then
+              echo "github.com reachable (HTTP $code)"; exit 0
+            fi
+            echo "github.com unreachable (attempt $i, code=$code), retrying in 15s"; sleep 15
+          done
+          echo "still unreachable after 5 attempts; proceeding to checkout anyway"
+
+      - name: Checkout chao-test codebase
+        uses: actions/checkout@v4
+
+      - name: Download chao-test image
+        uses: actions/download-artifact@v4
+        with:
+          name: chao-test-image
+          path: /tmp
+      - uses: ./.github/actions/run-chaos-test
+        with:
+          test-name: eo-chaos-durability
+          chaos-mesh-config: deploy/chaos-mesh/chaos-mesh-network-loss.yaml
+          repo-path: ${{ env.REPO_PATH }}
+          iterations: '1'
+          # produce under chaos, restart every broker, replay from the beginning
+          runner-script: scripts/run-durability.sh
+
+      - name: package reports
+        if: always()
+        env:
+          ARTIFACT_MODE: ${{ job.status == 'success' && 'slim' || 'full' }}
+          CHAO_TEST_COMMIT: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: ${{ env.REPO_PATH }}/scripts/collect-artifacts.sh "eo-chaos-durability"
+
+      - uses: actions/upload-artifact@v4
+        name: upload reports
+        if: always()
+        with:
+          name: artifacts-eo-chaos-durability
+          path: artifacts-eo-chaos-durability.zip
+
+      - uses: actions/upload-artifact@v4
+        name: upload metrics
+        if: always()
+        with:
+          name: metrics-eo-chaos-durability
+          path: metrics-eo-chaos-durability.zip
+          if-no-files-found: ignore
+
   idempotence-chao:
     needs: build
     if: ${{ github.event_name != 'workflow_dispatch' }}
@@ -306,12 +456,12 @@ jobs:
       REGISTRY_PASSWORD: ${{ secrets.ASCENTSTREAM_DOCKER_PASSWORD }}
       KAFKA_BOOTSTRAP_SERVERS: pulsar-asp-broker-headless:9092
       SEND_MSG_COUNT: 1000
-      TOPIC: transaction-1,transaction-2
+      TOPIC: ${{ matrix.test.topic || 'transaction-1,transaction-2' }}
       TOPIC_PARTITION: 10
       MAX_WAITING_TIME: 600
       # several test iterations per deployed cluster (scripts/run-iterations.sh)
       ITERATIONS: 3
-      MAIN_CLASS: com.ascentsream.tests.kop.ExactlyOnceMessaging
+      MAIN_CLASS: ${{ matrix.test.main-class || 'com.ascentsream.tests.kop.ExactlyOnceMessaging' }}
       # per-matrix-entry JVM system properties for discriminating experiments
       # (job-level env supports the matrix context; composite-action steps do
       # not inherit caller-step env)
@@ -374,6 +524,34 @@ jobs:
             chaos-mesh-config: "deploy/chaos-mesh/chaos-mesh-bookie-chaos.yaml",
             extra-opts: "-DCHAO_RETENTION_MINUTES=-1 -DCHAO_COMPACTION_FODDER=true"
           },
+          {
+            # transaction timeout lane: the test pod is cut off longer than the 10s
+            # transaction timeout, so the coordinator aborts the open transactions
+            # itself - the broker-side timeout path no other lane reaches
+            name: "eo-chaos-txn-timeout",
+            chaos-mesh-config: "deploy/chaos-mesh/chaos-mesh-txn-timeout.yaml",
+            extra-opts: "-DCHAO_COMPACTION_FODDER=true"
+          },
+          {
+            # consume-process-produce, the Kafka Streams shape: output records and
+            # consumed offsets in one transaction (sendOffsetsToTransaction)
+            name: "eo-chaos-streams",
+            chaos-mesh-config: "deploy/chaos-mesh/chaos-mesh-network-loss.yaml",
+            topic: "streams-in,streams-out",
+            send-msg-count: 2000,
+            main-class: "com.ascentsream.tests.kop.ConsumeProcessProduceMessaging",
+            extra-opts: "-DCHAO_COMPACTION_FODDER=true"
+          },
+          {
+            # two transactional producers interleaved on one partition, one of them
+            # aborting every third transaction on purpose
+            name: "eo-chaos-interleave",
+            chaos-mesh-config: "deploy/chaos-mesh/chaos-mesh-mix-chaos.yaml",
+            topic: "interleave",
+            send-msg-count: 2000,
+            main-class: "com.ascentsream.tests.kop.InterleavedProducersMessaging",
+            extra-opts: "-DCHAO_COMPACTION_FODDER=true"
+          }
         ]
 
     steps:
@@ -626,7 +804,9 @@ jobs:
     needs: build
     # "every 10th attempt" spelled without a modulo operator, which the
     # expression language does not have: true for attempts 1, 11, 21, 31, 41
-    # (a run accepts at most 50 attempts).
+    # (a run accepts at most 50 attempts). Both baselines in the one job:
+    # scripts/run-baseline.sh runs the exactly-once phase (iterations 1-3) and
+    # then the at-least-once phase (iterations 4-6) against the same cluster.
     if: ${{ github.event_name != 'workflow_dispatch' && contains(',1,11,21,31,41,', format(',{0},', github.run_attempt)) }}
     runs-on: ubuntu-latest
     timeout-minutes: 45
@@ -636,32 +816,8 @@ jobs:
       REGISTRY_USERNAME: ${{ secrets.ASCENTSTREAM_DOCKER_USERNAME }}
       REGISTRY_PASSWORD: ${{ secrets.ASCENTSTREAM_DOCKER_PASSWORD }}
       KAFKA_BOOTSTRAP_SERVERS: pulsar-asp-broker-headless:9092
-      SEND_MSG_COUNT: ${{ matrix.test.send-msg-count }}
-      TOPIC: ${{ matrix.test.topic }}
       TOPIC_PARTITION: 10
       MAX_WAITING_TIME: 600
-      MAIN_CLASS: ${{ matrix.test.main-class }}
-
-    strategy:
-      # other jobs should run even if one test fails
-      fail-fast: false
-      matrix:
-        test: [
-          {
-            name: "eo-normal",
-            chaos-mesh-config: "deploy/chaos-mesh/chaos-mesh-no-chaos.yaml",
-            topic: "transaction-1,transaction-2",
-            send-msg-count: 1000,
-            main-class: "com.ascentsream.tests.kop.ExactlyOnceMessaging"
-          },
-          {
-            name: "alo-normal",
-            chaos-mesh-config: "deploy/chaos-mesh/chaos-mesh-no-chaos.yaml",
-            topic: "at-least-once",
-            send-msg-count: 50000,
-            main-class: "com.ascentsream.tests.kop.AtLeastOnceMessaging"
-          }
-        ]
 
     steps:
       - name: Warm up github.com connectivity
@@ -685,10 +841,11 @@ jobs:
           path: /tmp
       - uses: ./.github/actions/run-chaos-test
         with:
-          test-name: ${{ matrix.test.name }}
-          chaos-mesh-config: ${{ matrix.test.chaos-mesh-config }}
+          test-name: baseline
+          chaos-mesh-config: deploy/chaos-mesh/chaos-mesh-no-chaos.yaml
           repo-path: ${{ env.REPO_PATH }}
-          iterations: '1'
+          iterations: '3'
+          runner-script: scripts/run-baseline.sh
 
       - name: package reports
         if: always()
@@ -696,14 +853,14 @@ jobs:
           ARTIFACT_MODE: ${{ job.status == 'success' && 'slim' || 'full' }}
           # a pull request run checks out a merge commit; the PR's head is what was tested
           CHAO_TEST_COMMIT: ${{ github.event.pull_request.head.sha || github.sha }}
-        run: ${{ env.REPO_PATH }}/scripts/collect-artifacts.sh "${{ matrix.test.name }}"
+        run: ${{ env.REPO_PATH }}/scripts/collect-artifacts.sh "baseline"
 
       - uses: actions/upload-artifact@v4
         name: upload reports
         if: always()
         with:
-          name: artifacts-${{ matrix.test.name }}
-          path: artifacts-${{ matrix.test.name }}.zip
+          name: artifacts-baseline
+          path: artifacts-baseline.zip
 
       - uses: actions/upload-artifact@v4
         # What the job tested and the numbers of each iteration, a few KB, kept from green
@@ -711,6 +868,6 @@ jobs:
         name: upload metrics
         if: always()
         with:
-          name: metrics-${{ matrix.test.name }}
-          path: metrics-${{ matrix.test.name }}.zip
+          name: metrics-baseline
+          path: metrics-baseline.zip
           if-no-files-found: ignore
