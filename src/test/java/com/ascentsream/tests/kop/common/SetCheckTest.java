@@ -88,6 +88,36 @@ class SetCheckTest {
     }
 
     @Test
+    void aRecordWhoseCommitOutcomeStayedUnknownIsFineEitherWay() {
+        // a commit that timed out may have committed or aborted broker-side: seeing the
+        // record is correct (it committed), not seeing it is correct (it aborted). Only
+        // the records with a KNOWN outcome decide the verdict (interleave, 2026-12-22:
+        // two such records were the only thing making a healthy run red)
+        SetCheck.Outcome visible = SetCheck.compare(
+                counts("a", 1, 1L), counts("a", 1, 1L, "a", 917, 1L, "a", 918, 1L),
+                counts("a", 917, 1L, "a", 918, 1L));
+        SetCheck.Outcome absent = SetCheck.compare(
+                counts("a", 1, 1L), counts("a", 1, 1L),
+                counts("a", 917, 1L, "a", 918, 1L));
+
+        assertTrue(visible.ok() && absent.ok());
+    }
+
+    @Test
+    void anUnknownOutcomeDoesNotWhiteOutARealViolation() {
+        SetCheck.Outcome outcome = SetCheck.compare(
+                counts("a", 1, 1L), counts("a", 1, 1L, "a", 7, 1L),
+                counts("a", 917, 1L));
+
+        assertEquals(java.util.List.of("a/7"), outcome.foreign());
+        SetCheck.Outcome lost = SetCheck.compare(
+                counts("a", 2, 1L, "a", 917, 1L), counts("a", 2, 1L),
+                counts("a", 917, 1L));
+        assertEquals(java.util.List.of("a/917"), lost.missing(),
+                "an unknown value is not expected - but a KNOWN commit still is");
+    }
+
+    @Test
     void topicsAreIndependent() {
         SetCheck.Outcome outcome = SetCheck.compare(
                 counts("a", 1, 1L), counts("b", 1, 1L));

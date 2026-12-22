@@ -47,7 +47,7 @@ class InterleavedProducersMessagingTest {
                 ""));
 
         Map<String, Map<Integer, Long>> expected =
-                InterleavedProducersMessaging.expectedFromBatches(batches.toString(), "interleave");
+                InterleavedProducersMessaging.batchesByOutcome(batches.toString(), "interleave", "commit");
 
         assertEquals(Map.of("interleave", Map.of(1, 1L, 2, 1L, 3, 1L, 4, 1L)), expected);
     }
@@ -63,8 +63,25 @@ class InterleavedProducersMessagingTest {
                 ""));
 
         Map<String, Map<Integer, Long>> expected =
-                InterleavedProducersMessaging.expectedFromBatches(batches.toString(), "interleave");
+                InterleavedProducersMessaging.batchesByOutcome(batches.toString(), "interleave", "commit");
 
         assertEquals(Map.of("interleave", Map.of(5, 2L)), expected);
+    }
+
+    @Test
+    void skippedBatchesAreTheUnknownOutcomeNotTheInvisibleOne() throws Exception {
+        Path batches = tempDir.resolve("batches.csv");
+        Files.writeString(batches, String.join("\n",
+                "producer,round,value,outcome",
+                "il-1,1,1,commit",
+                "il-2,4,11,skip",
+                "il-2,4,12,skip",
+                ""));
+
+        Map<String, Map<Integer, Long>> unknown =
+                InterleavedProducersMessaging.batchesByOutcome(
+                        batches.toString(), "interleave", "skip");
+
+        assertEquals(Map.of("interleave", Map.of(11, 1L, 12, 1L)), unknown);
     }
 }

@@ -128,7 +128,8 @@ public class ConsumeProcessProduceMessaging {
         }
         DataUtil.writeStringToFile(csv.toString(), outReceivedFile);
 
-        SetCheck.Outcome outcome = SetCheck.compare(processed.committedCounts, received);
+        SetCheck.Outcome outcome =
+                SetCheck.compare(processed.committedCounts, received, processed.skippedCounts);
         boolean accounted = processed.committed + processed.skipped == fed;
         boolean checkSuc = outcome.ok() && accounted && receivedTotal.get() >= processed.committed;
         log.info("number of fed records : {}", fed);
@@ -176,6 +177,9 @@ public class ConsumeProcessProduceMessaging {
     /** What the processing phase committed and skipped. */
     static final class ProcessResult {
         final Map<String, Map<Integer, Long>> committedCounts = new HashMap<>();
+        // the transformed values of records whose commit outcome stayed unknown: seeing
+        // them in the output is correct (they committed), not seeing them is too
+        final Map<String, Map<Integer, Long>> skippedCounts = new HashMap<>();
         int committed;
         int skipped;
     }
@@ -303,6 +307,8 @@ public class ConsumeProcessProduceMessaging {
                                 .merge(record.value() + TRANSFORM, 1L, Long::sum);
                         result.committed++;
                     } else {
+                        result.skippedCounts.computeIfAbsent(outTopic, __ -> new HashMap<>())
+                                .merge(record.value() + TRANSFORM, 1L, Long::sum);
                         result.skipped++;
                     }
                 }

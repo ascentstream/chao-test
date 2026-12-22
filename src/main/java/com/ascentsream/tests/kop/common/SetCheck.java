@@ -53,15 +53,27 @@ public final class SetCheck {
      */
     public static Outcome compare(Map<String, Map<Integer, Long>> committed,
                                   Map<String, Map<Integer, Long>> received) {
+        return compare(committed, received, java.util.Collections.emptyMap());
+    }
+
+    /**
+     * Same comparison, with the values whose transaction outcome stayed unknown (a commit
+     * that timed out may have committed or aborted broker-side): seeing them is correct,
+     * not seeing them is correct. They decide nothing - only values with a known outcome do.
+     */
+    public static Outcome compare(Map<String, Map<Integer, Long>> committed,
+                                  Map<String, Map<Integer, Long>> received,
+                                  Map<String, Map<Integer, Long>> unknown) {
         List<String> missing = new ArrayList<>();
         List<String> duplicated = new ArrayList<>();
         List<String> foreign = new ArrayList<>();
 
         Map<String, Map<Integer, Long>> committedSorted = sorted(committed);
         Map<String, Map<Integer, Long>> receivedSorted = sorted(received);
+        Map<String, Map<Integer, Long>> unknownSorted = sorted(unknown);
         for (Map.Entry<String, Map<Integer, Long>> entry : committedSorted.entrySet()) {
             String topic = entry.getKey();
-            Map<Integer, Long> got = receivedSorted.getOrDefault(topic, Map.of());
+            Map<Integer, Long> got = receivedSorted.getOrDefault(topic, java.util.Collections.emptyMap());
             for (Map.Entry<Integer, Long> value : entry.getValue().entrySet()) {
                 long expected = value.getValue();
                 long actual = got.getOrDefault(value.getKey(), 0L);
@@ -76,9 +88,10 @@ public final class SetCheck {
         }
         for (Map.Entry<String, Map<Integer, Long>> entry : receivedSorted.entrySet()) {
             String topic = entry.getKey();
-            Map<Integer, Long> wanted = committedSorted.getOrDefault(topic, Map.of());
+            Map<Integer, Long> wanted = committedSorted.getOrDefault(topic, java.util.Collections.emptyMap());
+            Map<Integer, Long> unknownValues = unknownSorted.getOrDefault(topic, java.util.Collections.emptyMap());
             for (Map.Entry<Integer, Long> value : entry.getValue().entrySet()) {
-                if (!wanted.containsKey(value.getKey())) {
+                if (!wanted.containsKey(value.getKey()) && !unknownValues.containsKey(value.getKey())) {
                     foreign.add(topic + "/" + value.getKey());
                 }
             }

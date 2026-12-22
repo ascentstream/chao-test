@@ -125,7 +125,8 @@ public class InterleavedProducersMessaging {
         }
         DataUtil.writeStringToFile(batches.toString(), batchesFile);
         // what a read_committed consumer must see: exactly the committed records
-        Map<String, Map<Integer, Long>> expectedFromLog = expectedFromBatches(batchesFile, topic);
+        Map<String, Map<Integer, Long>> expectedFromLog =
+                batchesByOutcome(batchesFile, topic, "commit");
         long expectedTotalLong = expectedFromLog.values().stream()
                 .flatMap(map -> map.values().stream()).mapToLong(Long::longValue).sum();
         int expectedTotal = (int) expectedTotalLong;
@@ -164,7 +165,9 @@ public class InterleavedProducersMessaging {
         DataUtil.writeStringToFile(csv.toString(),
                 DATA_ROOT_PATH + "/chao_test/interleave/received.csv");
 
-        SetCheck.Outcome outcome = SetCheck.compare(expectedFromLog, received);
+        Map<String, Map<Integer, Long>> unknownFromLog =
+                batchesByOutcome(batchesFile, topic, "skip");
+        SetCheck.Outcome outcome = SetCheck.compare(expectedFromLog, received, unknownFromLog);
         boolean checkSuc = outcome.ok() && receivedTotal.get() >= expectedTotal;
         log.info("number of committed records : {}", expectedTotal);
         log.info("number of skipped records (ambiguous commit) : {}", skipped);
@@ -179,13 +182,18 @@ public class InterleavedProducersMessaging {
         log.info("chao test result : {}.", checkSuc);
     }
 
-    /** The committed values of one topic, rebuilt from the batch log this run wrote. */
-    static Map<String, Map<Integer, Long>> expectedFromBatches(String batchesFile, String topic)
-            throws Exception {
+    /**
+     * The values of one outcome of one topic, rebuilt from the batch log this run wrote:
+     * pass "commit" for what must be visible, "skip" for the values whose transaction
+     * outcome stayed unknown (a commit that timed out may have committed or aborted
+     * broker-side - seeing them or not seeing them is correct either way).
+     */
+    static Map<String, Map<Integer, Long>> batchesByOutcome(
+            String batchesFile, String topic, String outcome) throws Exception {
         Map<String, Map<Integer, Long>> expected = new HashMap<>();
         for (String row : DataUtil.readToListFromFile(batchesFile, true)) {
             String[] array = row.split(",");
-            if (array.length < 4 || !"commit".equals(array[3])) {
+            if (array.length < 4 || !outcome.equals(array[3])) {
                 continue;
             }
             expected.computeIfAbsent(topic, __ -> new HashMap<>())
