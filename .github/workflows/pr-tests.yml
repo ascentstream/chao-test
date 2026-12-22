@@ -622,9 +622,18 @@ jobs:
   # for the burst program below.
   #   - #424: short broker->client loss bursts manufacturing the "append lands,
   #     ack lost, abort, next produce collides" recipe.
+  # The netloss-burst lane runs on demand only, never in the sampling cycle.
+  # It was built to reproduce asp-kop#424 (an in-flight produce lands, its ack
+  # is lost, the client aborts, the next produce collides): #424 was re-read
+  # on 2026-12-21 and closed as NOT a broker defect (Kafka client sequence
+  # rollback), so the lane has no target left. Its loss shape is also covered
+  # by eo-chaos-network-loss, which runs every cycle with nothing found.
+  #   Start it with: gh workflow run pr-tests.yml --ref <branch>
+  #   The bursts live in deploy/chaos-mesh/chaos-mesh-netloss-burst.yaml.
+
   eo-targeted-repro:
     needs: build
-    if: ${{ github.event_name != 'workflow_dispatch' }}
+    if: ${{ github.event_name == 'workflow_dispatch' }}
     runs-on: ubuntu-latest
     timeout-minutes: 60
     env:
@@ -800,9 +809,10 @@ jobs:
 
   # No-chaos baselines: they only need to prove the harness itself is green on
   # a healthy cluster, so 1 sample in 10 is enough. They run on a run's first
-  # attempt and then on every 10th rerun, which keeps the regular sampling
-  # cycle at 19 test jobs - inside the 20 concurrent jobs of the Free plan,
-  # so no job has to queue behind a second wave.
+  # attempt and then on every 10th rerun. That makes 17 regular test jobs and
+  # 18 on a baseline attempt - inside the 20 concurrent jobs of the Free plan,
+  # so no job has to queue behind a second wave (the 5 low-frequency ALO
+  # lanes add 5 on their attempts and queue 3).
   baseline:
     needs: build
     # "every 10th attempt" spelled without a modulo operator, which the
