@@ -15,8 +15,10 @@ package com.ascentsream.tests.kop;
 
 import static com.ascentsream.tests.kop.common.Constants.DATA_ROOT_PATH;
 
+import com.ascentsream.tests.kop.common.CompactionFodder;
 import com.ascentsream.tests.kop.common.DataUtil;
 import com.ascentsream.tests.kop.common.KafkaClientUtils;
+import com.ascentsream.tests.kop.common.PulsarClientUtils;
 import com.ascentsream.tests.kop.common.SetCheck;
 import java.nio.file.Files;
 import java.nio.file.Paths;
@@ -27,6 +29,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import org.apache.kafka.clients.consumer.ConsumerRecord;
 import org.apache.kafka.clients.consumer.ConsumerRecords;
 import org.apache.kafka.clients.consumer.KafkaConsumer;
+import org.apache.pulsar.client.admin.PulsarAdmin;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -50,6 +53,12 @@ public class ReplayConsumerMessaging {
         long maxWaitingTime = Long.parseLong(System.getProperty("max.waiting.time", String.valueOf(10 * 60)));
 
         String[] topics = DataUtil.parseTopics(topicStr);
+        String pulsarWebUrl = System.getProperty("pulsar.web.url", "http://pulsar-asp-proxy-headless:8080");
+        // compaction fodder (-DCHAO_COMPACTION_FODDER=true): the replay does not only read
+        // a quiescent cluster, it reads one whose bookies are trimming and compacting
+        // under it - what the committed data must survive as well.
+        PulsarAdmin pulsarAdmin = PulsarClientUtils.createPulsarAdmin(pulsarWebUrl);
+        CompactionFodder fodder = CompactionFodder.maybeStart(pulsarAdmin, bootstrapServers);
         String producerOffsetFile = DATA_ROOT_PATH + "/chao_test/exactly-once/producer/offset.csv";
         String replayFile = DATA_ROOT_PATH + "/chao_test/replay/received.csv";
         Files.createDirectories(Paths.get(replayFile).getParent());
@@ -114,5 +123,9 @@ public class ReplayConsumerMessaging {
         log.info("replay check (cold restart durability) : {}", checkSuc);
         log.info("replay durability test end");
         log.info("chao test result : {}.", checkSuc);
+        if (fodder != null) {
+            fodder.close();
+        }
+        pulsarAdmin.close();
     }
 }

@@ -15,11 +15,13 @@ package com.ascentsream.tests.kop;
 
 import static com.ascentsream.tests.kop.common.Constants.DATA_ROOT_PATH;
 
+import com.ascentsream.tests.kop.common.CompactionFodder;
 import com.ascentsream.tests.kop.common.DataUtil;
 import com.ascentsream.tests.kop.common.KafkaClientUtils;
 import com.ascentsream.tests.kop.common.PulsarClientUtils;
 import com.ascentsream.tests.kop.common.SetCheck;
 import com.ascentsream.tests.kop.common.TopicReset;
+import com.ascentsream.tests.kop.common.TopicRetention;
 import java.nio.file.Files;
 import java.nio.file.Paths;
 import java.time.Duration;
@@ -74,11 +76,20 @@ public class InterleavedProducersMessaging {
         Files.createDirectories(Paths.get(batchesFile).getParent());
         Files.deleteIfExists(Paths.get(batchesFile));
 
-        try (AdminClient kafkaAdmin = KafkaClientUtils.createKafkaAdmin(bootstrapServers);
-             PulsarAdmin pulsarAdmin = PulsarClientUtils.createPulsarAdmin(pulsarWebUrl)) {
-            TopicReset.recreate(TopicReset.viaKafkaAndPulsarAdmin(kafkaAdmin, pulsarAdmin),
-                    topic, partitionNum);
-        }
+        // The admin clients stay open for the whole run: the compaction fodder needs the
+        // Pulsar one, and both are closed with the run (see the end of main).
+        AdminClient kafkaAdmin = KafkaClientUtils.createKafkaAdmin(bootstrapServers);
+        PulsarAdmin pulsarAdmin = PulsarClientUtils.createPulsarAdmin(pulsarWebUrl);
+        TopicReset.recreate(TopicReset.viaKafkaAndPulsarAdmin(kafkaAdmin, pulsarAdmin),
+                topic, partitionNum);
+        // without a policy the platform default trims what KoP's position-index cursor
+        // has passed - under the running test (2026-12-22: the first 1374 records)
+        TopicRetention.keep((name, policies) ->
+                pulsarAdmin.topicPolicies().setRetention(name, policies), topic);
+        // compaction fodder (-DCHAO_COMPACTION_FODDER=true): dead entries in the bookies'
+        // shared entry logs, so that index compaction has something to relocate under
+        // this lane too. Failures are non-fatal by design.
+        CompactionFodder fodder = CompactionFodder.maybeStart(pulsarAdmin, bootstrapServers);
 
         // rounds of two records per producer; the first producer aborts every ABORT_EVERY-th
         // round, so about a third of its records must never be visible
@@ -180,6 +191,13 @@ public class InterleavedProducersMessaging {
         log.info("sent msg : suc {}, failed {}, total {}.", committed, skipped, committed + skipped);
         log.info("interleave test end");
         log.info("chao test result : {}.", checkSuc);
+
+        // stop the compaction fodder writer, then the admin clients
+        if (fodder != null) {
+            fodder.close();
+        }
+        kafkaAdmin.close(Duration.ofSeconds(10));
+        pulsarAdmin.close();
     }
 
     /**

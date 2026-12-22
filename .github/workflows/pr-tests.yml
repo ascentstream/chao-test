@@ -303,6 +303,9 @@ jobs:
       TOPIC_PARTITION: 10
       MAX_WAITING_TIME: 600
       MAIN_CLASS: com.ascentsream.tests.kop.ExactlyOnceMessaging
+      # dead entries in the bookies' entry logs under this lane too, so that the
+      # committed data must survive the cold restart AND index compaction
+      EXTRA_JVM_OPTS: -DCHAO_COMPACTION_FODDER=true
 
     steps:
       - name: Warm up github.com connectivity

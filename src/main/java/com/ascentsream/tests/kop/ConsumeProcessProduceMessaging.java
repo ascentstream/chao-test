@@ -15,11 +15,13 @@ package com.ascentsream.tests.kop;
 
 import static com.ascentsream.tests.kop.common.Constants.DATA_ROOT_PATH;
 
+import com.ascentsream.tests.kop.common.CompactionFodder;
 import com.ascentsream.tests.kop.common.DataUtil;
 import com.ascentsream.tests.kop.common.KafkaClientUtils;
 import com.ascentsream.tests.kop.common.PulsarClientUtils;
 import com.ascentsream.tests.kop.common.SetCheck;
 import com.ascentsream.tests.kop.common.TopicReset;
+import com.ascentsream.tests.kop.common.TopicRetention;
 import java.nio.file.Files;
 import java.nio.file.Paths;
 import java.time.Duration;
@@ -81,13 +83,24 @@ public class ConsumeProcessProduceMessaging {
         Files.deleteIfExists(Paths.get(fedFile));
         Files.deleteIfExists(Paths.get(outReceivedFile));
 
-        try (AdminClient kafkaAdmin = KafkaClientUtils.createKafkaAdmin(bootstrapServers);
-             PulsarAdmin pulsarAdmin = PulsarClientUtils.createPulsarAdmin(pulsarWebUrl)) {
-            TopicReset.recreate(TopicReset.viaKafkaAndPulsarAdmin(kafkaAdmin, pulsarAdmin),
-                    inTopic, partitionNum);
-            TopicReset.recreate(TopicReset.viaKafkaAndPulsarAdmin(kafkaAdmin, pulsarAdmin),
-                    outTopic, partitionNum);
-        }
+        // The admin clients stay open for the whole run: the compaction fodder needs the
+        // Pulsar one, and both are closed with the run (see the end of main).
+        AdminClient kafkaAdmin = KafkaClientUtils.createKafkaAdmin(bootstrapServers);
+        PulsarAdmin pulsarAdmin = PulsarClientUtils.createPulsarAdmin(pulsarWebUrl);
+        TopicReset.recreate(TopicReset.viaKafkaAndPulsarAdmin(kafkaAdmin, pulsarAdmin),
+                inTopic, partitionNum);
+        TopicReset.recreate(TopicReset.viaKafkaAndPulsarAdmin(kafkaAdmin, pulsarAdmin),
+                outTopic, partitionNum);
+        // without a policy the platform default trims what KoP's position-index cursor
+        // has passed - under the running test (2026-12-22: the first 1374 records)
+        TopicRetention.keep((name, policies) ->
+                pulsarAdmin.topicPolicies().setRetention(name, policies), inTopic);
+        TopicRetention.keep((name, policies) ->
+                pulsarAdmin.topicPolicies().setRetention(name, policies), outTopic);
+        // compaction fodder (-DCHAO_COMPACTION_FODDER=true): dead entries in the bookies'
+        // shared entry logs, so that index compaction has something to relocate under
+        // this lane too. Failures are non-fatal by design.
+        CompactionFodder fodder = CompactionFodder.maybeStart(pulsarAdmin, bootstrapServers);
 
         int fed = feed(bootstrapServers, inTopic, msgCount, fedFile);
         log.info("fed {} of {} input records ({} failed for good)", fed, msgCount, msgCount - fed);
@@ -149,6 +162,13 @@ public class ConsumeProcessProduceMessaging {
         log.info("sent msg : suc {}, failed {}, total {}.", processed.committed, processed.skipped, fed);
         log.info("streams test end");
         log.info("chao test result : {}.", checkSuc);
+
+        // stop the compaction fodder writer, then the admin clients
+        if (fodder != null) {
+            fodder.close();
+        }
+        kafkaAdmin.close(Duration.ofSeconds(10));
+        pulsarAdmin.close();
     }
 
     private static int feed(String bootstrapServers, String topic, int msgCount, String fedFile)
