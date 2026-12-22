@@ -42,6 +42,20 @@ import org.slf4j.LoggerFactory;
 public final class KafkaClientUtils {
     private static final Logger log = LoggerFactory.getLogger(KafkaClientUtils.class);
 
+    /**
+     * In-flight limit of the transactional producer. It has to be greater than 1: with exactly
+     * one request in flight the Kafka client (3.9.1, and the same code in 4.0 and 4.2) mutes a
+     * partition when a batch is drained and unmutes it only after the produce response was looked
+     * up in the transaction manager's partition table. An epoch bump that lands while that
+     * response is still on the wire empties the table, the lookup throws, and the unmute is
+     * skipped: the partition then stays muted for the rest of the producer's life, and every
+     * later record to it expires at delivery.timeout.ms. That is what wedged two archived runs
+     * (transaction-2-8 at 1878/2000 on 2026-12-16, transaction-1-9 / transaction-2-6 at 1630/2000
+     * on 2026-12-21). A transaction here carries one record per partition, so the request pattern
+     * is the same with any limit; 5, Kafka's own default, switches the muting off.
+     */
+    static final int TXN_MAX_IN_FLIGHT_REQUESTS = 5;
+
     private static KafkaConsumer<String, Integer> createKafkaConsumerUntilSuc(Properties props) {
         while (true) {
             try {
@@ -80,6 +94,14 @@ public final class KafkaClientUtils {
 
     public static KafkaProducer<String, Integer> getKafkaProducer(final String bootstrapServers,
                                                                   String transactionalId) {
+        return createKafkaProducerUntilSuc(producerProperties(bootstrapServers, transactionalId));
+    }
+
+    /**
+     * The producer settings of the harness, on their own so that they can be checked without
+     * building a producer. A null {@code transactionalId} selects the idempotent producer.
+     */
+    static Properties producerProperties(final String bootstrapServers, final String transactionalId) {
         Properties props = new Properties();
         props.put(ProducerConfig.BOOTSTRAP_SERVERS_CONFIG, bootstrapServers);
         props.put(ProducerConfig.KEY_SERIALIZER_CLASS_CONFIG, StringSerializer.class);
@@ -100,8 +122,9 @@ public final class KafkaClientUtils {
             props.put(ProducerConfig.TRANSACTION_TIMEOUT_CONFIG, 1000 * 10);
             props.put(ProducerConfig.DELIVERY_TIMEOUT_MS_CONFIG, 1000 * 5);
             props.put(ProducerConfig.MAX_BLOCK_MS_CONFIG, 20 * 1000);
+            props.put(ProducerConfig.MAX_IN_FLIGHT_REQUESTS_PER_CONNECTION, TXN_MAX_IN_FLIGHT_REQUESTS);
         }
-        return createKafkaProducerUntilSuc(props);
+        return props;
     }
 
 
