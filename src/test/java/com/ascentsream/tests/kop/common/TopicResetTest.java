@@ -20,7 +20,10 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.List;
+import java.util.concurrent.ExecutionException;
+import org.apache.kafka.common.errors.UnknownTopicOrPartitionException;
 import org.apache.pulsar.client.admin.PulsarAdminException;
 import org.junit.jupiter.api.Test;
 
@@ -28,7 +31,8 @@ import org.junit.jupiter.api.Test;
  * Unit tests for the delete-then-create sequencing of {@link TopicReset}. A
  * multi-iteration job recreates its topics on a cluster that still carries the
  * previous iteration's topic, so the sequence must hold when the topic exists
- * and when the deletion is still settling.
+ * and when the deletion is still settling - and when no broker hosts the topic
+ * for a moment, as right after a broker was killed.
  */
 class TopicResetTest {
 
@@ -41,6 +45,8 @@ class TopicResetTest {
         boolean exists;
         int createFailuresLeft;
         boolean deleteFails;
+        /** How many more deletes answer that no broker hosts the topic. */
+        int notHostedDeletesLeft;
 
         @Override
         public boolean exists(String topic) {
@@ -49,10 +55,16 @@ class TopicResetTest {
         }
 
         @Override
-        public void delete(String topic) {
+        public void delete(String topic) throws ExecutionException {
             calls.add("delete");
             if (deleteFails) {
                 throw new IllegalStateException("deletion rejected");
+            }
+            if (notHostedDeletesLeft > 0) {
+                notHostedDeletesLeft--;
+                // what the Kafka admin throws while no broker hosts the topic's partitions
+                throw new ExecutionException(new UnknownTopicOrPartitionException(
+                        "This server does not host this topic-partition"));
             }
             exists = false;
         }
@@ -138,6 +150,42 @@ class TopicResetTest {
 
         assertEquals(Arrays.asList("exists", "delete"), admin.calls,
                 "a topic that could not be deleted must never be reused");
+    }
+
+    @Test
+    void deleteIsRetriedWhileNoBrokerHostsTheTopic() throws Exception {
+        // 2026-12-23, eo-chaos-interleave iteration 2: a pod-kill had just taken the broker
+        // down, the delete was answered "does not host this topic-partition", and the harness
+        // aborted the whole test - after which its JVM hung for 52 minutes
+        ScriptedAdmin admin = new ScriptedAdmin();
+        admin.exists = true;
+        admin.notHostedDeletesLeft = 2;
+        RecordingSleeper sleeper = new RecordingSleeper();
+
+        TopicReset.recreate(admin, TOPIC, PARTITIONS, 3, sleeper);
+
+        assertEquals(Arrays.asList("exists", "delete", "delete", "delete", "create:" + PARTITIONS),
+                admin.calls);
+        assertEquals(Arrays.asList(1000L, 1000L, 3000L), sleeper.sleeps,
+                "wait between two deletes, then let the successful one settle before the create");
+    }
+
+    @Test
+    void givesUpWhenNoBrokerHostsTheTopicForEveryDeleteAttempt() {
+        ScriptedAdmin admin = new ScriptedAdmin();
+        admin.exists = true;
+        admin.notHostedDeletesLeft = Integer.MAX_VALUE;
+        RecordingSleeper sleeper = new RecordingSleeper();
+
+        IOException e = assertThrows(IOException.class,
+                () -> TopicReset.recreate(admin, TOPIC, PARTITIONS, 3, sleeper));
+
+        assertTrue(e.getMessage().contains(TOPIC), e.getMessage());
+        assertEquals(TopicReset.DELETE_ATTEMPTS,
+                admin.calls.stream().filter("delete"::equals).count());
+        assertEquals(Collections.nCopies(TopicReset.DELETE_ATTEMPTS - 1, 1000L), sleeper.sleeps,
+                "no sleep after the last attempt");
+        assertTrue(admin.exists, "a topic that could not be deleted must never be reused");
     }
 
     @Test

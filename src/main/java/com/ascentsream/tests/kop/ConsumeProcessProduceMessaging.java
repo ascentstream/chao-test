@@ -17,6 +17,7 @@ import static com.ascentsream.tests.kop.common.Constants.DATA_ROOT_PATH;
 
 import com.ascentsream.tests.kop.common.CompactionFodder;
 import com.ascentsream.tests.kop.common.DataUtil;
+import com.ascentsream.tests.kop.common.HarnessMain;
 import com.ascentsream.tests.kop.common.KafkaClientUtils;
 import com.ascentsream.tests.kop.common.PulsarClientUtils;
 import com.ascentsream.tests.kop.common.SetCheck;
@@ -65,7 +66,11 @@ public class ConsumeProcessProduceMessaging {
     private static final int ABORT_RETRY_MAX = 3;
     private static final long VERIFY_IDLE_MS = 30_000;
 
-    public static void main(String[] args) throws Exception {
+    public static void main(String[] args) {
+        HarnessMain.run(log, () -> run(args));
+    }
+
+    private static boolean run(String[] args) throws Exception {
         String bootstrapServers = System.getProperty("kafka.bootstrap.servers", "127.0.0.1:9092");
         String topicStr = System.getProperty("topic", "streams-in,streams-out");
         int msgCount = Integer.parseInt(System.getProperty("send.msg.count", "1000"));
@@ -169,6 +174,7 @@ public class ConsumeProcessProduceMessaging {
         }
         kafkaAdmin.close(Duration.ofSeconds(10));
         pulsarAdmin.close();
+        return checkSuc;
     }
 
     private static int feed(String bootstrapServers, String topic, int msgCount, String fedFile)

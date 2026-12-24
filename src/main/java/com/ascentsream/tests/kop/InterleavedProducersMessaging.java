@@ -17,6 +17,7 @@ import static com.ascentsream.tests.kop.common.Constants.DATA_ROOT_PATH;
 
 import com.ascentsream.tests.kop.common.CompactionFodder;
 import com.ascentsream.tests.kop.common.DataUtil;
+import com.ascentsream.tests.kop.common.HarnessMain;
 import com.ascentsream.tests.kop.common.KafkaClientUtils;
 import com.ascentsream.tests.kop.common.PulsarClientUtils;
 import com.ascentsream.tests.kop.common.SetCheck;
@@ -61,7 +62,11 @@ public class InterleavedProducersMessaging {
     /** the partition every record goes to - interleaved on purpose */
     private static final int PARTITION = 0;
 
-    public static void main(String[] args) throws Exception {
+    public static void main(String[] args) {
+        HarnessMain.run(log, () -> run(args));
+    }
+
+    private static boolean run(String[] args) throws Exception {
         String bootstrapServers = System.getProperty("kafka.bootstrap.servers", "127.0.0.1:9092");
         String topicStr = System.getProperty("topic", "interleave");
         int msgCount = Integer.parseInt(System.getProperty("send.msg.count", "1000"));
@@ -198,6 +203,7 @@ public class InterleavedProducersMessaging {
         }
         kafkaAdmin.close(Duration.ofSeconds(10));
         pulsarAdmin.close();
+        return checkSuc;
     }
 
     /**

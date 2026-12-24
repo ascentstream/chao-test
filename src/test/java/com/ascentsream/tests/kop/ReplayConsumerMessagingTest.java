@@ -1,0 +1,129 @@
+/**
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ * http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+package com.ascentsream.tests.kop;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+import com.ascentsream.tests.kop.common.SetCheck;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.Collections;
+import java.util.HashMap;
+import java.util.Map;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+
+/**
+ * Unit tests for the verdict of the cold-restart replay. The produce phase hands the replay
+ * the records it saw acknowledged inside committed transactions; the records whose commit
+ * timed out it skips without resending, and those may have committed broker-side. They are an
+ * unknown outcome, not records that were never written: on 2026-12-23 two of them (batch 446
+ * of 2000) failed a replay in which every original arrived exactly once.
+ */
+class ReplayConsumerMessagingTest {
+
+    private static final String TOPIC = "transaction-1";
+
+    @TempDir
+    Path tempDir;
+
+    private static Map<String, Map<Integer, Long>> counts(int... values) {
+        Map<Integer, Long> counts = new HashMap<>();
+        for (int value : values) {
+            counts.merge(value, 1L, Long::sum);
+        }
+        return Collections.singletonMap(TOPIC, counts);
+    }
+
+    @Test
+    void aRecordWhoseCommitStayedUnknownMayBeReplayedAndMayNot() {
+        Map<String, Map<Integer, Long>> originals = counts(1, 2, 3, 4);
+        Map<String, Map<Integer, Long>> committed = counts(1, 2, 3);
+
+        // the commit of record 4 timed out: it may have committed broker-side or not
+        assertTrue(ReplayConsumerMessaging.check(originals, committed, counts(1, 2, 3, 4)).ok());
+        assertTrue(ReplayConsumerMessaging.check(originals, committed, counts(1, 2, 3)).ok());
+    }
+
+    @Test
+    void aCommittedRecordLostByTheRestartIsStillALoss() {
+        SetCheck.Outcome outcome =
+                ReplayConsumerMessaging.check(counts(1, 2, 3), counts(1, 2, 3), counts(1, 2));
+
+        assertFalse(outcome.ok());
+        assertEquals(Collections.singletonList(TOPIC + "/3"), outcome.missing());
+    }
+
+    @Test
+    void anUnknownRecordDoesNotExcuseALostCommittedOne() {
+        Map<String, Map<Integer, Long>> originals = counts(1, 2);
+        Map<String, Map<Integer, Long>> committed = counts(1);
+
+        // record 2 was skipped by the producer, record 1 was committed and is gone
+        SetCheck.Outcome outcome = ReplayConsumerMessaging.check(originals, committed, counts(2));
+
+        assertFalse(outcome.ok());
+        assertEquals(Collections.singletonList(TOPIC + "/1"), outcome.missing());
+    }
+
+    @Test
+    void aRecordDeliveredTwiceIsStillADuplicate() {
+        SetCheck.Outcome outcome =
+                ReplayConsumerMessaging.check(counts(1, 2), counts(1, 2), counts(1, 2, 2));
+
+        assertFalse(outcome.ok());
+        assertEquals(Collections.singletonList(TOPIC + "/2 x2"), outcome.duplicated());
+    }
+
+    @Test
+    void aRecordTheProducePhaseNeverHandledIsStillForeign() {
+        Map<String, Map<Integer, Long>> originals = counts(1, 2, 3, 4);
+        Map<String, Map<Integer, Long>> committed = counts(1, 2, 3);
+
+        SetCheck.Outcome outcome =
+                ReplayConsumerMessaging.check(originals, committed, counts(1, 2, 3, 9));
+
+        assertFalse(outcome.ok());
+        assertEquals(Collections.singletonList(TOPIC + "/9"), outcome.foreign());
+    }
+
+    @Test
+    void originalsAreReadFromTheProducePhasesFilesInTopicOrder() throws Exception {
+        // one "key,value" file per topic, numbered from 1 in the order of the topic list
+        Path origin = tempDir.resolve("origin");
+        Files.createDirectories(origin);
+        Files.writeString(origin.resolve("messaging-key-1.csv"),
+                String.join("\n", "key,value", "transaction1_0,1", "transaction1_1,2", ""));
+        Files.writeString(origin.resolve("messaging-key-2.csv"),
+                String.join("\n", "key,value", "transaction2_0,101", ""));
+
+        Map<String, Map<Integer, Long>> originals = ReplayConsumerMessaging.readOriginals(
+                origin, new String[] {"transaction-1", "transaction-2"});
+
+        assertEquals(Map.of("transaction-1", Map.of(1, 1L, 2, 1L), "transaction-2", Map.of(101, 1L)),
+                originals);
+    }
+
+    @Test
+    void aMissingOriginFileLeavesNoRecordKnownToBeUnknown() throws Exception {
+        // a data dir without the origin files: the replay then judges against the committed
+        // set alone, the way it did before
+        Map<String, Map<Integer, Long>> originals =
+                ReplayConsumerMessaging.readOriginals(tempDir.resolve("nowhere"), new String[] {TOPIC});
+
+        assertEquals(Collections.emptyMap(), originals);
+    }
+}
