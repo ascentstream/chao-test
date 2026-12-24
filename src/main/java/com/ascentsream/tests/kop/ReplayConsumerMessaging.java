@@ -193,7 +193,7 @@ public class ReplayConsumerMessaging {
             throws IOException {
         Map<String, Map<Integer, Long>> originals = new HashMap<>();
         for (int i = 0; i < topics.length; i++) {
-            Path file = originDir.resolve("messaging-key-" + (i + 1) + ".csv");
+            Path file = originDir.resolve("messaging-key-" + i + ".csv");
             if (!Files.isRegularFile(file) || Files.size(file) == 0) {
                 log.warn("no origin data for topic {} ({}): records the producer skipped will "
                         + "count as never committed", topics[i], file);

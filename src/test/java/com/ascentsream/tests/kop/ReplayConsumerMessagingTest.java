@@ -102,13 +102,15 @@ class ReplayConsumerMessagingTest {
 
     @Test
     void originalsAreReadFromTheProducePhasesFilesInTopicOrder() throws Exception {
-        // one "key,value" file per topic, numbered from 1 in the order of the topic list
+        // one "key,value" file per topic, numbered from 0 in the order of the topic list -
+        // the way ExactlyOnceMessaging writes them (a 1-based read misfiles every topic's
+        // records under its neighbour and leaves the last topic without originals)
         Path origin = tempDir.resolve("origin");
         Files.createDirectories(origin);
+        Files.writeString(origin.resolve("messaging-key-0.csv"),
+                String.join("\n", "key,value", "transaction0_0,1", "transaction0_1,2", ""));
         Files.writeString(origin.resolve("messaging-key-1.csv"),
-                String.join("\n", "key,value", "transaction1_0,1", "transaction1_1,2", ""));
-        Files.writeString(origin.resolve("messaging-key-2.csv"),
-                String.join("\n", "key,value", "transaction2_0,101", ""));
+                String.join("\n", "key,value", "transaction1_0,101", ""));
 
         Map<String, Map<Integer, Long>> originals = ReplayConsumerMessaging.readOriginals(
                 origin, new String[] {"transaction-1", "transaction-2"});
