@@ -310,6 +310,57 @@ class TestFirstFailureWatch:
         assert done.returncode == 1
         assert "cannot find the kind node container" in done.stdout
 
+    @pytest.mark.integration
+    @pytest.mark.parametrize(
+        "harness",
+        [
+            "InterleavedProducersMessaging",
+            "ConsumeProcessProduceMessaging",
+            "ReplayConsumerMessaging",
+        ],
+    )
+    def test_an_error_of_a_newer_harness_triggers_the_snapshot_too(
+        self, cluster: Cluster, harness: str
+    ) -> None:
+        # 2026-12-24: the lanes added on 2026-12-22 log their errors under classes the
+        # trigger did not name, so the first failure of none of them was ever snapshotted
+        (cluster.root / "pod.log").write_text(
+            "[2026-12-23 12:10:04,583][main][ERROR][com.ascentsream.tests.kop."
+            + harness
+            + ":240]- commit of one record timed out, outcome unknown, skip it\n",
+            encoding="utf-8",
+        )
+
+        done = cluster.run("first-failure-watch.sh", "1")
+
+        assert done.returncode == 0, done.stderr
+        assert "first-failure: client logs of iteration 1 copied" in done.stdout
+        assert "commit of one record timed out" in done.stdout
+
+    @pytest.mark.unit
+    def test_the_trigger_names_every_harness_main(self) -> None:
+        # a main logs its errors under its own class: one that is not named in the trigger
+        # fails without a snapshot, the way the three newer lanes did for their first day
+        sources = SCRIPTS.parent / "src/main/java/com/ascentsream/tests/kop"
+        mains = sorted(
+            path.stem
+            for path in sources.glob("*.java")
+            if "public static void main(" in path.read_text(encoding="utf-8")
+        )
+        trigger = next(
+            line
+            for line in (SCRIPTS / "first-failure-watch.sh")
+            .read_text(encoding="utf-8")
+            .splitlines()
+            if line.startswith("TRIGGER=")
+        )
+
+        missing = [name for name in mains if name not in trigger]
+
+        assert (
+            missing == []
+        ), f"harness mains whose errors would not trigger the snapshot: {missing}"
+
 
 def iterations(cluster: Cluster) -> Path:
     return cluster.repo / "iterations"

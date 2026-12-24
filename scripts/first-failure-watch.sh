@@ -19,9 +19,13 @@ ITERATION=${1:?usage: first-failure-watch.sh <iteration>}
 APP_NS=pulsar-cluster
 POD=chao-test
 NODE_DIR=/kind/chao-test
-# Every ERROR line of the harness's own test code. The retry noise of common.KafkaClientUtils
-# (an admin client that cannot reach its bootstrap while a pod is down) is not a failure.
-TRIGGER='\]\[ERROR\]\[com\.ascentsream\.tests\.kop\.(task\.|ExactlyOnceMessaging|AtLeastOnceMessaging|IdempotenceMessaging)'
+# Every ERROR line of the harness's own test code. A main logs its errors under its own
+# class, so every harness main is named here - the three newer lanes were not for their
+# first day, and the first failure of none of them was ever snapshotted (a test in
+# scripts/tests/test_shell.py reads the sources and names a main that goes missing).
+# The retry noise of common.KafkaClientUtils (an admin client that cannot reach its
+# bootstrap while a pod is down) is not a failure.
+TRIGGER='\]\[ERROR\]\[com\.ascentsream\.tests\.kop\.(task\.|ExactlyOnceMessaging|AtLeastOnceMessaging|IdempotenceMessaging|ReplayConsumerMessaging|ConsumeProcessProduceMessaging|InterleavedProducersMessaging)'
 
 # the pod was created a moment ago; its log is readable once the container has started
 for _ in $(seq 1 60); do
