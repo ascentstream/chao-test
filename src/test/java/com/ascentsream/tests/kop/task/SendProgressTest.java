@@ -16,6 +16,7 @@ package com.ascentsream.tests.kop.task;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
 
+import java.util.function.LongSupplier;
 import org.junit.jupiter.api.Test;
 
 /**
@@ -135,7 +136,7 @@ class SendProgressTest {
     }
 
     /** A clock the test moves by hand. */
-    static final class TestClock implements java.util.function.LongSupplier {
+    static final class TestClock implements LongSupplier {
         private long now;
 
         void tick(long ms) {
