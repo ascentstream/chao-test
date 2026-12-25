@@ -41,10 +41,9 @@ public class ProducerTransactionTask {
     private final CountDownLatch resultFileReady = new CountDownLatch(1);
     private volatile boolean isDone = false;
     private volatile Thread sendWorker;
-    // recovery observability: the longest window in which send progress was fully
-    // stalled while the worker was still alive (a wedge that eventually self-heals
-    // still shows up here; variant-4 class failures stall until the test budget)
-    private volatile long maxStallMs = 0L;
+    // stamped by the sending thread on every message it accounts for: the stalls are
+    // exact to the message, not to the monitor's next sample
+    private final SendProgress sendProgress = new SendProgress(System::currentTimeMillis);
 
     public ProducerTransactionTask(String bootstrapServers, String transactionalId, String[] topics,
                                    Map<String, List<String>> producerMessages,
@@ -109,23 +108,23 @@ public class ProducerTransactionTask {
     }
 
     /**
-     * Longest send-progress stall observed by the monitor while the worker was
-     * alive. Used by the verdict for the recovery-budget assertion: a wedge that
-     * only resolves near the test budget is a recovery failure even if the run
+     * Longest stall the run recovered from. Gates the verdict: a stall that only
+     * resolved near the end of the test budget is a recovery failure even if the run
      * eventually turns in complete counts.
      */
     public long getMaxStallMs() {
-        return maxStallMs;
+        return sendProgress.maxResumedStallMs();
     }
 
     /**
-     * Wall-clock of the last send-count progress. Unlike {@link #getMaxStallMs()}
-     * (which only records stalls that RESUMED), reading this after the wait loop
+     * How long the producer has stood still when the run ends. Unlike
+     * {@link #getMaxStallMs()} (which only records stalls that RESUMED), this
      * measures the TERMINAL stall: a producer wedged until the budget expired
-     * reports a stall of nearly the whole budget here.
+     * reports a stall of nearly the whole budget here. Read it before the producer
+     * is stopped - afterwards the harness's own shutdown would be what is measured.
      */
-    public long getLastProgressAtMs() {
-        return lastProgressAtMs;
+    public long terminalStallMs() {
+        return sendProgress.terminalStallMs();
     }
 
     private void sendAllBatches() {
@@ -182,6 +181,8 @@ public class ProducerTransactionTask {
                     log.error("commit of batch {} timed out, outcome is unknown, skip this batch ({} messages)",
                             i, topics.length, e);
                     sendFailedCount.addAndGet(topics.length);
+                    // a skipped batch moves the account forward like a sent one
+                    noteProgress();
                     skip = true;
                 } catch (Exception e) {
                     log.error("commit batch {} error", i, e);
@@ -223,39 +224,42 @@ public class ProducerTransactionTask {
                     sendFailedCount.incrementAndGet();
                 }
             });
+            noteProgress();
         }
         log.info("send worker finished: sent {}, skipped(ambiguous commit) {}, isDone {}",
                 sendCount.get(), sendFailedCount.get(), isDone);
     }
 
-    private static final int ABORT_RETRY_MAX = 3;
+    /** Stalls shorter than this end before anyone would call them a stall; they are not logged. */
+    private static final long RESUMED_STALL_LOG_MS = 10_000L;
 
-    // updated on every send-count progress; read after the wait loop to measure the
-    // TERMINAL stall - the never-resumed wedge the resumed-stall metric cannot see
-    private volatile long lastProgressAtMs = System.currentTimeMillis();
+    /**
+     * Called by the sending thread whenever the account moved. Logs every stall that
+     * ended here, as the sending thread sees it: the line is what the "stalls that
+     * ended by themselves" metric counts.
+     */
+    private void noteProgress() {
+        SendProgress.ResumedStall stall = sendProgress.advanced(sendCount.get() + sendFailedCount.get());
+        if (stall != null && stall.ms() > RESUMED_STALL_LOG_MS) {
+            log.warn("recovery-report: send progress resumed after {} ms stall (suc {} -> {})",
+                    stall.ms(), stall.from(), stall.to());
+        }
+    }
+
+    private static final int ABORT_RETRY_MAX = 3;
 
     private void monitorSend() {
         int oneTopicSendNum = producerMessages.get(topics[0]).size();
         int sendAllNum = oneTopicSendNum * topics.length;
-        int lastProgress = sendCount.get() + sendFailedCount.get();
-        long lastProgressAt = System.currentTimeMillis();
         while ((sendCount.get() + sendFailedCount.get()) < sendAllNum && !isDone) {
             try {
+                // "failed" here and in the closing "sent msg" line means batches whose
+                // commit outcome stayed unknown (not resent); a send that failed is
+                // retried and is not counted. The wording is kept because the metrics
+                // extractor keys on the closing line.
                 log.info("sending msg : suc {}, failed {}, total {}.",
                         sendCount.get(), sendFailedCount.get(), sendAllNum);
                 Thread.sleep(3000);
-                int current = sendCount.get() + sendFailedCount.get();
-                if (current > lastProgress) {
-                    long stall = System.currentTimeMillis() - lastProgressAt;
-                    if (stall > 10_000) {
-                        log.warn("recovery-report: send progress resumed after {} ms stall "
-                                + "(suc {} -> {})", stall, lastProgress, current);
-                    }
-                    maxStallMs = Math.max(maxStallMs, stall);
-                    lastProgress = current;
-                    lastProgressAt = System.currentTimeMillis();
-                    lastProgressAtMs = lastProgressAt;
-                }
             } catch (InterruptedException e) {
                 // break, not re-interrupt-and-continue: sleeping with the flag set
                 // would throw immediately and turn this loop into a hot spin

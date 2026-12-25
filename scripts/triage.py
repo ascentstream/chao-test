@@ -178,25 +178,47 @@ def producer_wedge(
     others: tuple[Finding, ...],
     red_logs: list[tuple[str, list[str]]],
 ) -> tuple[Finding, ...]:
-    """The #421 family (2026-12-16/17): the producer stopped for the rest of the run and
-    nothing on the client side says why. By elimination that leaves KoP or the platform, so
-    the coordinator's transaction log and the broker thread dumps are the places to look.
+    """A red run whose producer did not get through its messages.
+
+    Two shapes share the short account, and the harness's own account line tells them
+    apart. "producer wedge": the producer had stopped for the rest of the run and
+    nothing on the client side says why - by elimination that leaves KoP or the
+    platform, so the coordinator's transaction log and the broker thread dumps are the
+    places to look. "producer incomplete": the account is short but the producer had
+    only just moved, and no stall of the run overran the recovery budget - the run
+    budget ended first, which is this harness's timing.
     """
     if any(finding.verdict == HARNESS_OR_CLIENT for finding in others):
         return ()
+    red = tuple(row for row in rows if row["verdict"] is False)
+    cut_off = tuple(
+        row
+        for row in red
+        if row["accounted"] is not None
+        and row["accounted"] < row["agreed"]
+        and row["wedge"] is False
+        and row["stall_ok"] is not False
+    )
     stopped = tuple(
         row
-        for row in rows
-        if row["verdict"] is False and (row["wedge"] or row["budget_exhausted"])
+        for row in red
+        if row not in cut_off and (row["wedge"] or row["budget_exhausted"])
     )
-    if not stopped:
-        return ()
-    evidence = tuple(
-        f"{name}:{number}: {line.strip()[:220]}"
+    lines = tuple(
+        (name, number, line.strip()[:220])
         for name, lines in red_logs
         for number, line in enumerate(lines, start=1)
-        if "producer wedge: accounted" in line
-        or ("exceed" in line and "will exit" in line)
+    )
+    cut_off_evidence = tuple(
+        f"{name}:{number}: {text}"
+        for name, number, text in lines
+        if "producer incomplete: accounted" in text
+    )
+    wedge_evidence = tuple(
+        f"{name}:{number}: {text}"
+        for name, number, text in lines
+        if "producer wedge: accounted" in text
+        or ("exceed" in text and "will exit" in text)
     )
     described = "; ".join(
         (
@@ -206,16 +228,38 @@ def producer_wedge(
         )
         for row in stopped
     )
+    # a wedge in any iteration is the finding that saves a forensic look; a cutoff
+    # elsewhere in the same job must not answer for it
+    if stopped:
+        return (
+            Finding(
+                "kop-producer-wedge",
+                "The producer stopped for the rest of the run",
+                "medium",
+                KOP_SUSPECT,
+                f"{described}, and no client-side signature explains it. That is the shape of "
+                "the #421 family, a transaction the coordinator never finished; by elimination, "
+                "check the coordinator's transaction log and the broker thread dumps.",
+                wedge_evidence,
+            ),
+        )
+    if not cut_off:
+        return ()
     return (
         Finding(
-            "kop-producer-wedge",
-            "The producer stopped for the rest of the run",
+            "harness-budget-cutoff",
+            "The run budget ended before the producer had finished",
             "medium",
-            KOP_SUSPECT,
-            f"{described}, and no client-side signature explains it. That is the shape of "
-            "the #421 family, a transaction the coordinator never finished; by elimination, "
-            "check the coordinator's transaction log and the broker thread dumps.",
-            evidence,
+            HARNESS_OR_CLIENT,
+            "; ".join(
+                f"iter-{row['iteration']}: accounted {row['accounted']} of "
+                f"{row['agreed']}, last progress {row['terminal_stall_ms']} ms before "
+                "the run stopped"
+                for row in cut_off
+            )
+            + ". The producer had only just moved and no stall overran the recovery "
+            "budget: the run budget ran out first. Not a wedge.",
+            cut_off_evidence,
         ),
     )
 

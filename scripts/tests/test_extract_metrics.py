@@ -105,6 +105,76 @@ BUDGET_LINE = (
     "Waiting for 602 s exceed 600 s, will exit!"
 )
 
+# The other way an account can be short: the producer was still sending when the run
+# budget ended. The harness says so instead of calling it a wedge.
+INCOMPLETE_LINE = (
+    "[2026-12-25 06:24:07,361][main][ERROR][com.ascentsream.tests.kop.ExactlyOnceMessaging:290]- "
+    "producer incomplete: accounted 1524/2000 messages (sent 1524 + skipped 0) - last "
+    "progress 3890 ms before the run stopped, under the 120000 ms wedge threshold; the "
+    "600 s run budget ended first"
+)
+
+# The lines an iteration prints at its end, as the archive of 2026-12-25 06:26 has
+# them, with the account line and the two stall reports left to the caller.
+_ITERATION_END = """
+*************exactly once test end *************
+[2026-12-25 06:24:07,161][main][INFO][com.ascentsream.tests.kop.ExactlyOnceMessaging:227]- *************results analysis*************
+[2026-12-25 06:24:07,161][main][INFO][com.ascentsream.tests.kop.ExactlyOnceMessaging:231]- number of original messages : 2000
+{sent_line}
+[2026-12-25 06:24:07,292][main][INFO][com.ascentsream.tests.kop.ExactlyOnceMessaging:235]- check whether the sent offset is increasing : true
+[2026-12-25 06:24:07,360][main][INFO][com.ascentsream.tests.kop.common.DataUtil:400]- redelivery-report: duplicates=0, regressions=0
+[2026-12-25 06:24:07,360][main][INFO][com.ascentsream.tests.kop.ExactlyOnceMessaging:248]- {stall_line}
+[2026-12-25 06:24:07,360][main][INFO][com.ascentsream.tests.kop.ExactlyOnceMessaging:253]- recovery-report: terminal send-progress stall {terminal_stall} ms
+{account_line}
+[2026-12-25 06:24:11,184][main][INFO][com.ascentsream.tests.kop.ExactlyOnceMessaging:57]- chao test result : false.
+"""
+
+_STALL_OK = "recovery-report: max send-progress stall 15459 ms, budget 360000 ms : true"
+_STALL_TOO_LONG = (
+    "recovery-report: max send-progress stall 400001 ms, budget 360000 ms : false"
+)
+
+
+def _iteration(
+    account_line: str, stall_line: str = _STALL_OK, terminal_stall: int = 3890
+):
+    """One red iteration that ran out of its budget, with the given account line."""
+    return (
+        "[2026-12-25 06:24:00,825][main][INFO][com.ascentsream.tests.kop.ExactlyOnceMessaging:166]- "
+        "Waiting for 603 s exceed 600 s, will exit!\n"
+        "[2026-12-25 06:24:03,472][txn-send-monitor][INFO]"
+        "[com.ascentsream.tests.kop.task.ProducerTransactionTask:280]- "
+        + "sent msg : suc 1524, failed 0, total 2000.\n"
+        + _ITERATION_END.format(
+            sent_line=(
+                "[2026-12-25 06:24:07,188][main][INFO]"
+                "[com.ascentsream.tests.kop.ExactlyOnceMessaging:232]- "
+                "number of successfully sent messages : 1524"
+            ),
+            stall_line=stall_line,
+            terminal_stall=terminal_stall,
+            account_line=account_line,
+        )
+    )
+
+
+# The 2026-12-25 06:26 iteration with the account line the harness prints now. No
+# client-side signature anywhere in it, so the triage reaches its producer rule by
+# elimination - the situation the old line was read in.
+CUTOFF_LOG = _iteration(INCOMPLETE_LINE)
+# A real wedge: the account is short and the producer had stopped for good.
+WEDGE_LOG = _iteration(
+    "[2026-12-25 06:24:07,361][main][ERROR][com.ascentsream.tests.kop.ExactlyOnceMessaging:285]- "
+    "producer wedge: accounted 322/2000 messages (sent 322 + skipped 0) - no progress for "
+    "902000 ms before the run stopped: a recovery failure whatever the consumer saw",
+    terminal_stall=902000,
+)
+# The account line of a cutoff, but the run also had a stall it never recovered from
+# in time: not "the budget was too tight", a recovery that was too slow.
+SLOW_RECOVERY_LOG = _iteration(
+    INCOMPLETE_LINE, stall_line=_STALL_TOO_LONG, terminal_stall=59000
+)
+
 
 @pytest.mark.unit
 def test_running_out_of_the_waiting_budget_is_recorded() -> None:
@@ -120,6 +190,15 @@ def test_a_wedged_producer_is_flagged_with_the_accounted_counts() -> None:
     m = extract_metrics.parse_iteration(EO_LOG + WEDGE_LINE + "\n")
     assert m["wedge"] is True
     assert (m["accounted"], m["agreed"]) == (1630, 2000)
+
+
+@pytest.mark.unit
+def test_a_producer_cut_off_by_the_budget_is_not_a_wedge() -> None:
+    # 2026-12-25: 1524/2000 at the run's fastest rate, reported as "producer wedge"
+    # by a count-only gate. The account is still recorded, the wedge is not claimed.
+    m = extract_metrics.parse_iteration(EO_LOG + INCOMPLETE_LINE + "\n")
+    assert m["wedge"] is False
+    assert (m["accounted"], m["agreed"]) == (1524, 2000)
 
 
 @pytest.mark.unit

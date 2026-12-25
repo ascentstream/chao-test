@@ -82,7 +82,7 @@ if [ ! -s "$DIR/triage.md" ] && [ -f "$SCRIPTS_DIR/triage.py" ]; then
 fi
 
 # --- summary skeleton ---
-VERDICT=$(grep -E "chao test result|sent msg : suc|Waiting for .* exceed|producer wedge" "$DIR/ci-job.log" 2>/dev/null | tail -5 || true)
+VERDICT=$(grep -E "chao test result|sent msg : suc|Waiting for .* exceed|producer (wedge|incomplete)" "$DIR/ci-job.log" 2>/dev/null | tail -5 || true)
 BUILD_INFO=$(cat "$DIR/build-info.txt" 2>/dev/null || echo "(none: this bundle is from before the build info existed)")
 TRIAGE=$(sed '1d' "$DIR/triage.md" 2>/dev/null || echo "(none)")
 

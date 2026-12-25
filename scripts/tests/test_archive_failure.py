@@ -146,6 +146,33 @@ def test_a_failed_job_is_archived_with_its_log_its_bundle_and_a_summary(
     assert "(待补)" in summary
 
 
+def test_the_summary_keeps_the_line_that_says_why_the_account_is_short(
+    archiver: Archiver,
+) -> None:
+    # the harness prints one of two account lines under a short count: a wedge, or a
+    # producer that was still sending when the budget ended. The summary must carry
+    # whichever it was - the wedge line made it in, the other one did not.
+    account = (
+        "2026-12-25T06:24:07,361Z [2026-12-25 06:24:07,361][main][ERROR]"
+        "[com.ascentsream.tests.kop.ExactlyOnceMessaging:290]- producer incomplete: "
+        "accounted 1524/2000 messages (sent 1524 + skipped 0) - last progress 3890 ms "
+        "before the run stopped, under the 120000 ms wedge threshold; the 600 s run "
+        "budget ended first\n"
+    )
+    job_log = (
+        "2026-12-25T06:24:11,184Z [2026-12-25 06:24:11,184][main][INFO]"
+        "[com.ascentsream.tests.kop.ExactlyOnceMessaging:57]- chao test result : false.\n"
+        + account
+        + "2026-12-25T06:24:13,140Z test_name: eo-chaos-mix\n"
+    )
+
+    result = archiver.run("bigloop-c1", job_log=job_log, bundle=None)
+
+    assert result.returncode == 0, result.stderr
+    summary = (archiver.archived_dirs()[0] / "summary.md").read_text(encoding="utf-8")
+    assert "producer incomplete: accounted 1524/2000 messages" in summary
+
+
 def test_the_triage_is_run_from_the_archivers_own_directory(archiver: Archiver) -> None:
     result = archiver.run("bigloop-c1", bundle={"artifacts/build-info.txt": BUILD_INFO})
 

@@ -7,7 +7,13 @@ import json
 from datetime import datetime, timezone
 
 import pytest
-from test_extract_metrics import EO_LOG, WEDGE_LINE
+from test_extract_metrics import (
+    CUTOFF_LOG,
+    EO_LOG,
+    SLOW_RECOVERY_LOG,
+    WEDGE_LINE,
+    WEDGE_LOG,
+)
 
 import signatures as sig
 import triage
@@ -579,6 +585,50 @@ class TestTriage:
             "client-muted-partition"
         ]
         assert report.assessment == "harness-or-client"
+
+    @pytest.mark.integration
+    def test_a_producer_cut_off_by_the_budget_is_not_blamed_on_kop(
+        self, tmp_path
+    ) -> None:
+        # 1524/2000, still sending at the run's fastest rate when the budget ended. The
+        # count alone read as the #421 family; the terminal stall (3.9 s) says the
+        # harness stopped a healthy producer.
+        root = tmp_path / "artifacts"
+        write(root / "chao-test/iterations/iter-1.log", CUTOFF_LOG.splitlines())
+
+        report = triage.triage(root)
+
+        assert [finding.name for finding in report.findings] == [
+            "harness-budget-cutoff"
+        ]
+        assert report.assessment == "harness-or-client"
+
+    @pytest.mark.integration
+    def test_a_cutoff_in_one_iteration_does_not_hide_a_wedge_in_another(
+        self, tmp_path
+    ) -> None:
+        root = tmp_path / "artifacts"
+        write(root / "chao-test/iterations/iter-1.log", WEDGE_LOG.splitlines())
+        write(root / "chao-test/iterations/iter-2.log", CUTOFF_LOG.splitlines())
+
+        report = triage.triage(root)
+
+        assert "kop-producer-wedge" in [finding.name for finding in report.findings]
+        assert report.assessment == "kop-suspect"
+
+    @pytest.mark.integration
+    def test_a_slow_recovery_is_not_read_as_a_tight_budget(self, tmp_path) -> None:
+        # the account line is the cutoff's, but the run had a stall longer than its
+        # recovery budget: the producer did stop, it just moved again before the end
+        root = tmp_path / "artifacts"
+        write(root / "chao-test/iterations/iter-1.log", SLOW_RECOVERY_LOG.splitlines())
+
+        report = triage.triage(root)
+
+        assert "harness-budget-cutoff" not in [
+            finding.name for finding in report.findings
+        ]
+        assert report.assessment == "kop-suspect"
 
     @pytest.mark.integration
     def test_a_green_tree_says_so_and_finds_nothing(self, tmp_path) -> None:

@@ -46,6 +46,14 @@ import org.slf4j.LoggerFactory;
 public class ExactlyOnceMessaging {
     private static final Logger log = LoggerFactory.getLogger(ExactlyOnceMessaging.class);
 
+    /**
+     * How long the producer must have stood still at the end, with its account still
+     * short, to count as wedged. Far above the longest recovery seen in the sampling
+     * loop (33 s) and below every wedge seen there (minutes).
+     */
+    static final long WEDGE_STALL_THRESHOLD_MS =
+            Long.getLong("CHAO_WEDGE_STALL_THRESHOLD_MS", 120_000L);
+
     public static void main(String[] args) {
         boolean checkSuc = false;
         try {
@@ -59,14 +67,24 @@ public class ExactlyOnceMessaging {
     }
 
     /**
-     * A run is only complete when the producer ACCOUNTED for every message: sent
-     * (in the offset csv) or definitively skipped (ambiguous commit timeout).
-     * A terminally wedged producer whose consumer happened to receive the sent
-     * prefix must fail the verdict - that shape read as green on 2026-12-19
-     * (loop20 cycle 10: sent 472/2000, zero failures, "chao test result : true").
+     * A run is complete only when the producer accounted for every message: sent, or
+     * definitively skipped (ambiguous commit). The consumer receiving exactly the
+     * sent prefix is not completion - a wedged producer produces that prefix too.
      */
     static boolean producerAccountedFor(int sentCount, int sendFailedCount, int msgTotalNum) {
         return sentCount + sendFailedCount >= msgTotalNum;
+    }
+
+    /**
+     * Whether the producer wedged: the account is short and the producer had stopped
+     * making progress well before the run ended. A short account alone does not say
+     * why - a producer that was still sending when the budget ran out leaves the same
+     * count as one that died early - so only the stall tells them apart.
+     */
+    static boolean producerWedged(int sentCount, int sendFailedCount, int msgTotalNum,
+                                  long terminalStallMs, long wedgeStallThresholdMs) {
+        return !producerAccountedFor(sentCount, sendFailedCount, msgTotalNum)
+                && terminalStallMs > wedgeStallThresholdMs;
     }
 
     private static boolean run() throws ExecutionException, InterruptedException, IOException {
@@ -211,6 +229,10 @@ public class ExactlyOnceMessaging {
             }
             Thread.sleep(3000);
         }
+        // the terminal stall must be read BEFORE stopping the producer: once the run
+        // is over, closing the consumers and writing the csv take seconds, and a stall
+        // measured after that is the harness's own shutdown, not the producer's
+        long terminalStallMs = producerTask.terminalStallMs();
         // stop the producer worker (no-op if already done) and wait for its offset file
         producerTask.setDone(true);
         if (!producerTask.awaitResultFile(180_000)) {
@@ -247,22 +269,26 @@ public class ExactlyOnceMessaging {
             boolean recoveryOk = maxStallMs <= budgetMs;
             log.info("recovery-report: max send-progress stall {} ms, budget {} ms : {}",
                     maxStallMs, budgetMs, recoveryOk);
-            // the resumed-stall metric cannot see the terminal wedge: measure it
-            // directly from the last send-progress timestamp
-            long terminalStallMs = System.currentTimeMillis() - producerTask.getLastProgressAtMs();
+            // terminalStallMs was read right before the producer was stopped (see above)
             log.info("recovery-report: terminal send-progress stall {} ms", terminalStallMs);
-            // producer-completion gate: a producer that never accounted for every
-            // message (sent + skipped) terminally wedged - the consumer receiving
-            // exactly the sent prefix must NOT read as green (loop20 cycle 10,
-            // 2026-12-19: sent 472/2000, zero failures, verdict true)
-            boolean producerAccounted = producerAccountedFor(
-                    sendCount.get(), producerTask.getSendFailedCount().get(), msgTotalNum);
+            // an account that is not complete fails the run whatever the reason: the
+            // consumer receiving the sent prefix is not completion
+            int sent = sendCount.get();
+            int skipped = producerTask.getSendFailedCount().get();
+            boolean producerAccounted = producerAccountedFor(sent, skipped, msgTotalNum);
             if (!producerAccounted) {
-                log.error("producer wedge: accounted {}/{} messages (sent {} + skipped {}) - "
-                        + "a terminally wedged producer is a recovery failure regardless of "
-                        + "the prefix the consumer saw",
-                        sendCount.get() + producerTask.getSendFailedCount().get(), msgTotalNum,
-                        sendCount.get(), producerTask.getSendFailedCount().get());
+                if (producerWedged(sent, skipped, msgTotalNum, terminalStallMs, WEDGE_STALL_THRESHOLD_MS)) {
+                    log.error("producer wedge: accounted {}/{} messages (sent {} + skipped {}) - "
+                            + "no progress for {} ms before the run stopped: a recovery failure "
+                            + "whatever the consumer saw",
+                            sent + skipped, msgTotalNum, sent, skipped, terminalStallMs);
+                } else {
+                    log.error("producer incomplete: accounted {}/{} messages (sent {} + skipped {}) - "
+                            + "last progress {} ms before the run stopped, under the {} ms wedge "
+                            + "threshold; the {} s run budget ended first",
+                            sent + skipped, msgTotalNum, sent, skipped, terminalStallMs,
+                            WEDGE_STALL_THRESHOLD_MS, maxWaitingTime);
+                }
             }
             // producer-side check gates the verdict too: non-incrementing offsets are
             // an exactly-once violation even if the consumer-side multiset matches

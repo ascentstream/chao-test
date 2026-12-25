@@ -88,6 +88,8 @@ STALL_LINE = (
     r"recovery-report: max send-progress stall (\d+) ms, budget (\d+) ms : (true|false)"
 )
 WEDGE_LINE = r"producer wedge: accounted (\d+)/(\d+) messages"
+# the account is short and the producer was still progressing: cut off by the budget
+INCOMPLETE_LINE = r"producer incomplete: accounted (\d+)/(\d+) messages"
 BUDGET_LINE = r"Waiting for (\d+) s exceed (\d+) s, will exit!"
 
 
@@ -168,6 +170,8 @@ def delivery_report(log_text: str, harness: str) -> dict[str, Any]:
     """What was agreed, sent, received and found wrong at the end of the iteration."""
     sent = last_match(SENT_LINE, log_text)
     wedge = last_match(WEDGE_LINE, log_text)
+    # a short account with the producer still progressing: the budget ran out first
+    incomplete = last_match(INCOMPLETE_LINE, log_text)
     redelivery = last_match(
         r"redelivery-report: duplicates=(\d+), regressions=(\d+)", log_text
     )
@@ -210,8 +214,8 @@ def delivery_report(log_text: str, harness: str) -> dict[str, Any]:
             if harness == "unknown"
             else last_match(BUDGET_LINE, log_text) is not None
         ),
-        "accounted": _int(wedge, 1),
-        "agreed": _int(wedge, 2),
+        "accounted": _int(wedge or incomplete, 1),
+        "agreed": _int(wedge or incomplete, 2),
     }
 
 
