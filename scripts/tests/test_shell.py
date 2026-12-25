@@ -16,7 +16,8 @@ SCRIPTS = Path(__file__).resolve().parents[1]
 KUBECTL = r"""#!/usr/bin/env bash
 echo "kubectl $*" >> "$STUB_DIR/kube.log"
 case "$*" in
-  "-n pulsar-cluster get pods") echo "pulsar-asp-broker-0   1/1   Running";;
+  "-n pulsar-cluster get pods"|"get pod -n pulsar-cluster")
+    echo "pulsar-asp-broker-0   1/1   Running";;
   "-n pulsar-cluster get pods -l cluster=pulsar-asp,component=broker,!job-name -o name")
     printf 'pod/pulsar-asp-broker-0\npod/pulsar-asp-broker-1\n';;
   "-n pulsar-cluster get pod pulsar-asp-broker-0 -o jsonpath="*) echo "broker0@sha256:image0";;
@@ -49,6 +50,12 @@ case "$*" in
   "-n pulsar-cluster logs chao-test")
     [ -n "${STUB_POD_NEVER_STARTS:-}" ] && exit 1
     cat "$STUB_DIR/pod.log";;
+  "get pod chao-test -n pulsar-cluster")
+    [ -z "${STUB_POD_GONE:-}" ] && printf 'NAME        READY  STATUS\nchao-test  0/1   Running\n';;
+  "get pod chao-test -o jsonpath={.status.phase} -n pulsar-cluster")
+    echo "${STUB_POD_PHASE:-Succeeded}";;
+  "get pod chao-test -o jsonpath={.status.conditions"*" -n pulsar-cluster")
+    echo "${STUB_POD_READY:-True}";;
   "-n pulsar-cluster get pod chao-test -o jsonpath="*)
     [ -z "${STUB_NODE_UNKNOWN:-}" ] && echo "kind-control-plane";;
   "-n pulsar-cluster get pod chao-test -o wide")
@@ -101,7 +108,7 @@ grep -q "chao test result : true" "$STUB_DIR/pod.log"
 class Cluster:
     """A stub cluster: the stub commands first on PATH, a fake repository, and what they logged."""
 
-    def __init__(self, root: Path) -> None:
+    def __init__(self, root: Path, real_wait: bool = False) -> None:
         self.root = root
         self.bin = root / "bin"
         self.repo = root / "repo"
@@ -121,6 +128,9 @@ class Cluster:
         ):
             (self.repo / "scripts" / name).write_text(body, encoding="utf-8")
             (self.repo / "scripts" / name).chmod(0o755)
+        if real_wait:
+            # the tests of the wait script itself run the real one
+            self.copy_real("wait-workflow-completion.sh")
         self.copy_real("run-iterations.sh")
         self.copy_real("first-failure-watch.sh")
         self.copy_real("cp-logs-from-kind.sh")
@@ -360,6 +370,104 @@ class TestFirstFailureWatch:
         assert (
             missing == []
         ), f"harness mains whose errors would not trigger the snapshot: {missing}"
+
+
+@pytest.fixture
+def waiting(tmp_path) -> Cluster:
+    """A cluster whose wait script is the real one, with a pod that ended green."""
+    cluster = Cluster(tmp_path, real_wait=True)
+    cluster.set_pod_log(
+        ["[2026-12-24 16:23:49,964][main][INFO]- chao test result : true."]
+    )
+    return cluster
+
+
+class TestWaitForTheHarness:
+    """scripts/wait-workflow-completion.sh against the real script.
+
+    It is the only thing that ends a test job: it waits for the harness pod, then
+    reads the verdict from the pod's log. Until 2026-12-24 it knew two ways for a pod
+    to be done (Succeeded, Ready) and waited forever for anything else. On
+    2026-12-24 the harness died at start-up, the pod went to Failed, and the job
+    polled a dead pod for 50 minutes until the runner's time limit cancelled it.
+    """
+
+    @pytest.mark.integration
+    def test_a_harness_that_died_at_start_ends_the_job_red(
+        self, waiting: Cluster
+    ) -> None:
+        # the 2026-12-24 shape: the pod is Failed and its log has no verdict line
+        waiting.set_pod_log(
+            ["[2026-12-24 16:23:49,964][main][ERROR]- test aborted by unexpected error"]
+        )
+
+        done = waiting.run(
+            "wait-workflow-completion.sh",
+            STUB_POD_PHASE="Failed",
+            STUB_POD_READY="False",
+        )
+
+        assert done.returncode == 1
+        assert waiting.count("sleep.log", "") <= 1, "no polling of a pod that is done"
+
+    @pytest.mark.integration
+    def test_a_pod_that_never_starts_is_given_up_with_a_reason(
+        self, waiting: Cluster
+    ) -> None:
+        # ImagePullBackOff, a node that never schedules it: Pending for good
+        done = waiting.run(
+            "wait-workflow-completion.sh",
+            STUB_POD_PHASE="Pending",
+            STUB_POD_READY="False",
+        )
+
+        assert done.returncode != 0
+        assert (
+            waiting.count("sleep.log", "") <= 600
+        ), "it does not wait for the job limit"
+        assert "never became ready" in done.stdout
+
+    @pytest.mark.integration
+    def test_the_wait_for_readiness_is_bounded_by_WAIT_READY_TIMEOUT(
+        self, waiting: Cluster
+    ) -> None:
+        # 20 s of 5 s polls: four sleeps, then the reason; the verdict in the log is never read
+        done = waiting.run(
+            "wait-workflow-completion.sh",
+            STUB_POD_PHASE="Pending",
+            STUB_POD_READY="False",
+            WAIT_READY_TIMEOUT="20",
+        )
+
+        assert done.returncode != 0
+        assert waiting.count("sleep.log", "") == 4
+        assert "never became ready" in done.stdout
+        assert "success!" not in done.stdout
+
+    @pytest.mark.integration
+    def test_a_pod_that_becomes_ready_is_followed(self, waiting: Cluster) -> None:
+        done = waiting.run("wait-workflow-completion.sh", STUB_POD_PHASE="Running")
+
+        assert done.returncode == 0
+        assert waiting.count("sleep.log", "") == 0
+
+    @pytest.mark.integration
+    def test_a_succeeded_pod_is_judged_by_its_log(self, waiting: Cluster) -> None:
+        done = waiting.run("wait-workflow-completion.sh")
+
+        assert done.returncode == 0
+        assert "success!" in done.stdout
+
+    @pytest.mark.integration
+    def test_a_pod_without_a_verdict_line_is_not_a_success(
+        self, waiting: Cluster
+    ) -> None:
+        # Succeeded, yet the log says nothing: a verdict must be read, not assumed
+        waiting.set_pod_log(["[2026-12-24 16:23:49,964][main][INFO]- working"])
+
+        done = waiting.run("wait-workflow-completion.sh")
+
+        assert done.returncode != 0
 
 
 def iterations(cluster: Cluster) -> Path:
