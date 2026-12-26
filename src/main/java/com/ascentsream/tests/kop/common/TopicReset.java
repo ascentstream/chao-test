@@ -93,10 +93,12 @@ public final class TopicReset {
 
     public static void recreate(Admin admin, String topic, int partitions, int createAttempts, Sleeper sleeper)
             throws IOException, InterruptedException {
+        boolean deleted = false;
         try {
             if (admin.exists(topic)) {
                 deleteWhenHosted(admin, topic, sleeper);
                 sleeper.sleep(AFTER_DELETE_WAIT_MS);
+                deleted = true;
             }
         } catch (InterruptedException e) {
             throw e;
@@ -112,6 +114,22 @@ public final class TopicReset {
                 throw e;
             } catch (Exception e) {
                 log.warn("create topic {} attempt {}/{} failed: {}", topic, attempt, createAttempts, e.getMessage());
+                if (!deleted) {
+                    // The listing can come back empty while the broker is cut off from the
+                    // metadata store, which reads as "no such topic". A create that finds the
+                    // topic there proves it is: delete it now, once, and carry on.
+                    try {
+                        deleteWhenHosted(admin, topic, sleeper);
+                        sleeper.sleep(AFTER_DELETE_WAIT_MS);
+                    } catch (InterruptedException ie) {
+                        throw ie;
+                    } catch (Exception de) {
+                        throw new IOException(
+                                "failed to delete the existing topic " + topic + ", abort test", de);
+                    }
+                    deleted = true;
+                    continue;
+                }
                 if (attempt < createAttempts) {
                     sleeper.sleep(CREATE_RETRY_INTERVAL_MS);
                 }

@@ -47,11 +47,16 @@ class TopicResetTest {
         boolean deleteFails;
         /** How many more deletes answer that no broker hosts the topic. */
         int notHostedDeletesLeft;
+        /**
+         * The topic is there, but exists() says it is not: the broker answered the listing
+         * with an empty list while it was cut off from the metadata store.
+         */
+        boolean existsLies;
 
         @Override
         public boolean exists(String topic) {
             calls.add("exists");
-            return exists;
+            return exists && !existsLies;
         }
 
         @Override
@@ -72,7 +77,9 @@ class TopicResetTest {
         @Override
         public void create(String topic, int partitions) throws PulsarAdminException {
             calls.add("create:" + partitions);
-            if (createFailuresLeft > 0) {
+            // what the real operations answer: the topic is still there, or the scripted
+            // number of attempts are to fail
+            if (exists || createFailuresLeft > 0) {
                 createFailuresLeft--;
                 throw new PulsarAdminException("Partitioned topic already exists");
             }
@@ -128,6 +135,7 @@ class TopicResetTest {
     @Test
     void givesUpAfterTheConfiguredCreateAttempts() {
         ScriptedAdmin admin = new ScriptedAdmin();
+        admin.exists = true;            // deleted first: every later create failure is a plain one
         admin.createFailuresLeft = 100;
         RecordingSleeper sleeper = new RecordingSleeper();
 
@@ -136,7 +144,44 @@ class TopicResetTest {
 
         assertTrue(e.getMessage().contains(TOPIC) && e.getMessage().contains("3"), e.getMessage());
         assertEquals(3, admin.calls.stream().filter(c -> c.startsWith("create")).count());
-        assertEquals(Arrays.asList(1000L, 1000L), sleeper.sleeps, "no sleep after the last attempt");
+        assertEquals(Arrays.asList(3000L, 1000L, 1000L), sleeper.sleeps,
+                "the post-delete wait, then one between attempts, none after the last");
+    }
+
+    @Test
+    void aTopicTheListingNeverShowedIsStillDeletedOnceWhenTheCreateFindsIt() {
+        // the case of the old givesUpAfterTheConfiguredCreateAttempts: the listing said no
+        // such topic, and every create said otherwise. That is a topic that is there.
+        ScriptedAdmin admin = new ScriptedAdmin();
+        admin.createFailuresLeft = 100;
+        RecordingSleeper sleeper = new RecordingSleeper();
+
+        assertThrows(IOException.class, () -> TopicReset.recreate(admin, TOPIC, PARTITIONS, 3, sleeper));
+
+        assertEquals(Arrays.asList("exists", "create:" + PARTITIONS, "delete", "create:" + PARTITIONS,
+                "create:" + PARTITIONS), admin.calls,
+                "the first create that finds the topic triggers exactly one delete");
+        assertEquals(Arrays.asList(3000L, 1000L), sleeper.sleeps);
+    }
+
+    @Test
+    void aTopicThatSurvivesItsDeletionIsNotReused() {
+        // the listing did not show it, the create did, the delete went through - and the
+        // create still finds it: one delete is all this run owes it
+        ScriptedAdmin admin = new ScriptedAdmin();
+        admin.exists = true;
+        admin.existsLies = true;
+        admin.createFailuresLeft = 100;     // the create keeps finding the topic
+        RecordingSleeper sleeper = new RecordingSleeper();
+
+        IOException e = assertThrows(IOException.class,
+                () -> TopicReset.recreate(admin, TOPIC, PARTITIONS, 4, sleeper));
+
+        assertTrue(e.getMessage().contains(TOPIC) && e.getMessage().contains("4"), e.getMessage());
+        assertEquals(Arrays.asList("exists", "create:" + PARTITIONS, "delete", "create:" + PARTITIONS,
+                "create:" + PARTITIONS, "create:" + PARTITIONS), admin.calls,
+                "deleted exactly once, on the first create that found the topic");
+        assertEquals(Arrays.asList(3000L, 1000L, 1000L), sleeper.sleeps);
     }
 
     @Test
@@ -186,6 +231,40 @@ class TopicResetTest {
         assertEquals(Collections.nCopies(TopicReset.DELETE_ATTEMPTS - 1, 1000L), sleeper.sleeps,
                 "no sleep after the last attempt");
         assertTrue(admin.exists, "a topic that could not be deleted must never be reused");
+    }
+
+    @Test
+    void aTopicTheListingDidNotShowIsDeletedOnceTheCreateSaysItIsThere() throws Exception {
+        // 2026-12-25: right after chaos hit, the broker answered the listing with no topics at
+        // all, so the topic looked absent; it was there, and every create said so.
+        ScriptedAdmin admin = new ScriptedAdmin();
+        admin.exists = true;
+        admin.existsLies = true;
+        RecordingSleeper sleeper = new RecordingSleeper();
+
+        TopicReset.recreate(admin, TOPIC, PARTITIONS, 3, sleeper);
+
+        assertEquals(Arrays.asList("exists", "create:" + PARTITIONS, "delete", "create:" + PARTITIONS),
+                admin.calls, "a create that finds the topic still there must delete it and retry");
+        assertEquals(Arrays.asList(3000L), sleeper.sleeps, "the deletion must settle before the retry");
+    }
+
+    @Test
+    void aCreateThatKeepsFindingTheTopicGivesUp() {
+        ScriptedAdmin admin = new ScriptedAdmin();
+        admin.exists = true;
+        admin.existsLies = true;
+        admin.deleteFails = true;
+        RecordingSleeper sleeper = new RecordingSleeper();
+
+        IOException e = assertThrows(IOException.class,
+                () -> TopicReset.recreate(admin, TOPIC, PARTITIONS, 3, sleeper));
+
+        assertTrue(e.getMessage().contains(TOPIC), e.getMessage());
+        assertEquals(1, admin.calls.stream().filter("delete"::equals).count(),
+                "the delete is not retried on its own here: a failed one is final, as before");
+        assertEquals(Arrays.asList("create:" + PARTITIONS, "delete"),
+                admin.calls.subList(1, admin.calls.size()));
     }
 
     @Test
