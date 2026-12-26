@@ -16,6 +16,9 @@ package com.ascentsream.tests.kop;
 import static com.ascentsream.tests.kop.common.Constants.DATA_ROOT_PATH;
 import static com.ascentsream.tests.kop.common.KafkaClientUtils.getKafkaProducer;
 import com.ascentsream.tests.kop.common.ConsumerGroupsCli;
+import com.ascentsream.tests.kop.common.CompactionFodder;
+import com.ascentsream.tests.kop.common.HarnessMain;
+import com.ascentsream.tests.kop.common.TopicReset;
 import com.ascentsream.tests.kop.common.DataUtil;
 import com.ascentsream.tests.kop.common.KafkaClientUtils;
 import com.ascentsream.tests.kop.common.PulsarClientUtils;
@@ -45,7 +48,11 @@ import org.slf4j.LoggerFactory;
 public class IdempotenceMessaging {
     private static final Logger log = LoggerFactory.getLogger(IdempotenceMessaging.class);
 
-    public static void main(String[] args)
+    public static void main(String[] args) {
+        HarnessMain.run(log, () -> run(args));
+    }
+
+    private static boolean run(String[] args)
             throws ExecutionException, InterruptedException, IOException {
         long startTime = System.currentTimeMillis();
         String originMsgFile = DATA_ROOT_PATH + "/chao_test/origin/" + "messaging-key.csv";
@@ -65,20 +72,19 @@ public class IdempotenceMessaging {
         List<String> producerMessages = DataUtil.readToListFromFile(originMsgFile, true);
         AdminClient kafkaAdmin = KafkaClientUtils.createKafkaAdmin(bootstrapServers);
 
-        if (kafkaAdmin.listTopics().names().get().contains(topic)) {
-            kafkaAdmin.deleteTopics(Collections.singleton(topic)).all().get();
-            Thread.sleep(3000);
-        }
         NewTopic newTopic = new NewTopic(topic, partitionNum, (short) 2);
         Map<String, String> topicConfig = new HashMap<>();
         topicConfig.put(TopicConfig.RETENTION_MS_CONFIG, String.valueOf(10 * 60 * 1000L));
         newTopic.configs(topicConfig);
         PulsarAdmin pulsarAdmin = PulsarClientUtils.createPulsarAdmin(pulsarWebUrl);
+        // A topic left behind by an earlier iteration is deleted first. The create is
+        // retried while that deletion settles and aborts the run if it never succeeds:
+        // running against a half-deleted topic would make the verdict meaningless.
+        TopicReset.recreate(TopicReset.viaKafkaAndPulsarAdmin(kafkaAdmin, pulsarAdmin), topic, partitionNum);
         try {
-            pulsarAdmin.topics().createPartitionedTopic(topic, partitionNum);
             pulsarAdmin.topicPolicies().setRetention(topic, new RetentionPolicies(-1, -1));
         } catch (Exception e) {
-            log.error("createPartitionedTopic error : ", e);
+            log.error("setRetention error : ", e);
         }
 
         AtomicInteger sendCount = new AtomicInteger();
@@ -88,6 +94,9 @@ public class IdempotenceMessaging {
         KafkaProducer<String, Integer> producer = getKafkaProducer(bootstrapServers);
         ProducerTask producerTask = new ProducerTask(producer, topic, producerMessages, producerOffsetFile,
                 sendCount, sendQueue);
+        // compaction fodder (optional, -DCHAO_COMPACTION_FODDER=true): see CompactionFodder
+        CompactionFodder fodder = CompactionFodder.maybeStart(pulsarAdmin, bootstrapServers);
+
         Thread.sleep(5000);
         producerTask.start();
         consumerTask.start();
@@ -141,10 +150,14 @@ public class IdempotenceMessaging {
             PulsarClientUtils.printInternalStats(pulsarAdmin, topic);
             kafkaAdmin.deleteTopics(Collections.singleton(topic)).all();
             kafkaAdmin.close(Duration.ofMillis(10000));
+            if (fodder != null) {
+                fodder.close();
+            }
             pulsarAdmin.close();
         } catch (Exception e) {
+            // the verdict is already logged above; a failed cleanup must not replace it
             log.error("clean resource error, ", e);
-            System.exit(1);
         }
+        return checkSuc;
     }
 }

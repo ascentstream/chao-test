@@ -89,7 +89,29 @@ function install()
         --set global.aspImageTag=${PLATFORM_IMAGE_TAG} \
         --create-namespace -n ${ASP_NAMESPACE} \
         --values ${RUNNING_DIR}/chart/asp-values.yaml
-    kubectl get pod  -n ${ASP_NAMESPACE} 
+    # compaction test profile: gcWaitTime must go through the FIRST-CLASS CR field.
+    # The operator renders spec.config.* after config.custom, so the custom entry
+    # from bookkeeper.configData is overridden by the operator default (900000),
+    # and ServerConfiguration.validate() then rejects the shortened
+    # minorCompactionInterval (30*1000 < 900000) -> bookies CrashLoopBackOff
+    # (red runs cc360b3 / b45ad19). Patch right after install so the operator's
+    # reconciliation generates the conf with gcWaitTime=10000.
+    kubectl patch bookkeeper ${ASP_RELEASE_NAME}-asp-bookie -n ${ASP_NAMESPACE} \
+        --type merge -p '{"spec":{"config":{"gcWaitTime":10000}}}' || true
+    # The chart pins enable-config-prefix=false on the BookKeeper CR, so configData
+    # custom keys reach the pod as UNPREFIXED env vars, which apply-config-from-env.py
+    # only applies as update-if-exists - keys absent from the stock conf (fork keys
+    # like compactionUseLocationIndex, entryLogSizeLimit) are silently dropped.
+    # Flipping the annotation switches custom keys to the PULSAR_PREFIX_ add-or-update
+    # path; strictly additive for keys that already worked via the update path.
+    kubectl annotate bookkeeper ${ASP_RELEASE_NAME}-asp-bookie -n ${ASP_NAMESPACE} \
+        platform.ascentstream.com/enable-config-prefix=true --overwrite || true
+    # same pinned-false annotation on the Broker CR: managedLedger* keys in
+    # broker.configData happen to exist in the stock broker.conf (update path
+    # works), but future new keys need the prefixed add-or-update path too
+    kubectl annotate broker ${ASP_RELEASE_NAME}-asp -n ${ASP_NAMESPACE} \
+        platform.ascentstream.com/enable-config-prefix=true --overwrite || true
+    kubectl get pod  -n ${ASP_NAMESPACE}
     echo "installed as-plartform"
 
     check_pod_status "pulsar-asp-proxy-0"
