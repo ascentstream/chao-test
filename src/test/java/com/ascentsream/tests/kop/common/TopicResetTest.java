@@ -52,10 +52,21 @@ class TopicResetTest {
          * with an empty list while it was cut off from the metadata store.
          */
         boolean existsLies;
+        /**
+         * Creates that are answered "already exists" from stale metadata: the topic is gone, and
+         * the create that lands on the other broker goes through.
+         */
+        int staleCreatesLeft;
+        /** How many more listings answer that the topic is not there. */
+        int listingMissesLeft;
 
         @Override
         public boolean exists(String topic) {
             calls.add("exists");
+            if (listingMissesLeft > 0) {
+                listingMissesLeft--;
+                return false;
+            }
             return exists && !existsLies;
         }
 
@@ -79,8 +90,9 @@ class TopicResetTest {
             calls.add("create:" + partitions);
             // what the real operations answer: the topic is still there, or the scripted
             // number of attempts are to fail
-            if (exists || createFailuresLeft > 0) {
+            if (exists || createFailuresLeft > 0 || staleCreatesLeft > 0) {
                 createFailuresLeft--;
+                staleCreatesLeft--;
                 throw new PulsarAdminException("Partitioned topic already exists");
             }
         }
@@ -158,10 +170,11 @@ class TopicResetTest {
 
         assertThrows(IOException.class, () -> TopicReset.recreate(admin, TOPIC, PARTITIONS, 3, sleeper));
 
-        assertEquals(Arrays.asList("exists", "create:" + PARTITIONS, "delete", "create:" + PARTITIONS,
-                "create:" + PARTITIONS), admin.calls,
-                "the first create that finds the topic triggers exactly one delete");
-        assertEquals(Arrays.asList(3000L, 1000L), sleeper.sleeps);
+        assertEquals(Arrays.asList("exists", "create:" + PARTITIONS, "create:" + PARTITIONS,
+                "create:" + PARTITIONS, "delete"), admin.calls,
+                "a streak of creates that find the topic triggers exactly one delete");
+        assertEquals(Arrays.asList(1000L, 1000L, 3000L), sleeper.sleeps,
+                "no delete before the streak; its wait comes after it");
     }
 
     @Test
@@ -178,10 +191,10 @@ class TopicResetTest {
                 () -> TopicReset.recreate(admin, TOPIC, PARTITIONS, 4, sleeper));
 
         assertTrue(e.getMessage().contains(TOPIC) && e.getMessage().contains("4"), e.getMessage());
-        assertEquals(Arrays.asList("exists", "create:" + PARTITIONS, "delete", "create:" + PARTITIONS,
-                "create:" + PARTITIONS, "create:" + PARTITIONS), admin.calls,
-                "deleted exactly once, on the first create that found the topic");
-        assertEquals(Arrays.asList(3000L, 1000L, 1000L), sleeper.sleeps);
+        assertEquals(Arrays.asList("exists", "create:" + PARTITIONS, "create:" + PARTITIONS,
+                "create:" + PARTITIONS, "delete", "create:" + PARTITIONS), admin.calls,
+                "deleted exactly once, after the creates kept finding the topic");
+        assertEquals(Arrays.asList(1000L, 1000L, 3000L), sleeper.sleeps);
     }
 
     @Test
@@ -242,11 +255,83 @@ class TopicResetTest {
         admin.existsLies = true;
         RecordingSleeper sleeper = new RecordingSleeper();
 
+        TopicReset.recreate(admin, TOPIC, PARTITIONS, 5, sleeper);
+
+        assertEquals(Arrays.asList("exists", "create:" + PARTITIONS, "create:" + PARTITIONS,
+                "create:" + PARTITIONS, "delete", "create:" + PARTITIONS),
+                admin.calls, "creates that keep finding the topic must delete it and retry");
+        assertEquals(Arrays.asList(1000L, 1000L, 3000L), sleeper.sleeps,
+                "the deletion must settle before the retry");
+    }
+
+    @Test
+    void aStaleAlreadyExistsIsOutlastWithoutADelete() throws Exception {
+        // 2026-12-26: the topic was deleted by the broker that owned it; the other broker's
+        // metadata cache had gone stale after a ZooKeeper session expiry and kept answering
+        // "already exists". The admin requests alternate between the brokers, so the next
+        // create lands on the one that knows the topic is gone.
+        ScriptedAdmin admin = new ScriptedAdmin();
+        admin.staleCreatesLeft = 1;
+        RecordingSleeper sleeper = new RecordingSleeper();
+
         TopicReset.recreate(admin, TOPIC, PARTITIONS, 3, sleeper);
 
-        assertEquals(Arrays.asList("exists", "create:" + PARTITIONS, "delete", "create:" + PARTITIONS),
-                admin.calls, "a create that finds the topic still there must delete it and retry");
-        assertEquals(Arrays.asList(3000L), sleeper.sleeps, "the deletion must settle before the retry");
+        assertEquals(Arrays.asList("exists", "create:" + PARTITIONS, "create:" + PARTITIONS),
+                admin.calls, "no delete: there is nothing left to delete");
+        assertEquals(Arrays.asList(1000L), sleeper.sleeps, "and no wait for a deletion to settle");
+    }
+
+    @Test
+    void aStaleAlreadyExistsTwiceInARowStillGetsNoDelete() throws Exception {
+        ScriptedAdmin admin = new ScriptedAdmin();
+        admin.staleCreatesLeft = 2;
+        RecordingSleeper sleeper = new RecordingSleeper();
+
+        TopicReset.recreate(admin, TOPIC, PARTITIONS, 4, sleeper);
+
+        assertEquals(0, admin.calls.stream().filter("delete"::equals).count());
+        assertEquals(3, admin.calls.stream().filter(c -> c.startsWith("create")).count());
+    }
+
+    @Test
+    void aTopicTheClusterNoLongerHasIsNotWaitedFor() {
+        // the stale answer never clears within the budget: the delete is tried once, the
+        // listing confirms the topic is gone, and the run fails on the create, not the delete
+        ScriptedAdmin admin = new ScriptedAdmin();
+        admin.createFailuresLeft = 100;
+        admin.notHostedDeletesLeft = Integer.MAX_VALUE;
+        RecordingSleeper sleeper = new RecordingSleeper();
+
+        IOException e = assertThrows(IOException.class,
+                () -> TopicReset.recreate(admin, TOPIC, PARTITIONS, 5, sleeper));
+
+        assertTrue(e.getMessage().contains("failed to create topic"), e.getMessage());
+        assertTrue(e.getMessage().contains("still answers that it exists"),
+                "the abort must say what answered the creates - a stale broker, not a topic: " + e.getMessage());
+        assertEquals(1, admin.calls.stream().filter("delete"::equals).count(),
+                "one try is enough to learn that nobody has the topic");
+        assertEquals(5, admin.calls.stream().filter(c -> c.startsWith("create")).count());
+        assertEquals(Collections.nCopies(3, 1000L), sleeper.sleeps,
+                "only the waits between creates: no delete retries, nothing to settle");
+    }
+
+    @Test
+    void aListedTopicThatNoBrokerHostsIsStillDeletedBeforeTheCreateIsGivenUp() throws Exception {
+        // nobody answered the first delete, but the listing shows the partitions: the topic is
+        // there, it is only not served yet, so it is waited for like any other
+        ScriptedAdmin admin = new ScriptedAdmin();
+        admin.exists = true;
+        admin.listingMissesLeft = 1;
+        admin.notHostedDeletesLeft = 3;
+        RecordingSleeper sleeper = new RecordingSleeper();
+
+        TopicReset.recreate(admin, TOPIC, PARTITIONS, 5, sleeper);
+
+        assertEquals(Arrays.asList("exists", "create:" + PARTITIONS, "create:" + PARTITIONS,
+                "create:" + PARTITIONS, "delete", "exists", "delete", "delete", "delete",
+                "create:" + PARTITIONS), admin.calls);
+        assertEquals(Arrays.asList(1000L, 1000L, 1000L, 1000L, 3000L), sleeper.sleeps,
+                "two creates apart, two deletes apart, then the settling wait");
     }
 
     @Test
@@ -263,8 +348,8 @@ class TopicResetTest {
         assertTrue(e.getMessage().contains(TOPIC), e.getMessage());
         assertEquals(1, admin.calls.stream().filter("delete"::equals).count(),
                 "the delete is not retried on its own here: a failed one is final, as before");
-        assertEquals(Arrays.asList("create:" + PARTITIONS, "delete"),
-                admin.calls.subList(1, admin.calls.size()));
+        assertEquals(Arrays.asList("create:" + PARTITIONS, "create:" + PARTITIONS,
+                "create:" + PARTITIONS, "delete"), admin.calls.subList(1, admin.calls.size()));
     }
 
     @Test

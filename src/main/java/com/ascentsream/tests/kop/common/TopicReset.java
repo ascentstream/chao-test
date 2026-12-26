@@ -34,6 +34,11 @@ import org.apache.pulsar.client.admin.PulsarAdmin;
  * broker hosting the topic yet; a delete that fails for any other reason
  * still aborts the run, because a topic that could not be deleted must never
  * be reused.
+ *
+ * <p>"Already exists" is not proof that the topic is there. After a ZooKeeper
+ * session expiry a broker keeps answering from stale topic metadata, and only
+ * the broker that deleted the topic knows it is gone. Such a create is
+ * outlasted; a delete is tried only when the creates keep failing.
  */
 @Slf4j
 public final class TopicReset {
@@ -46,6 +51,12 @@ public final class TopicReset {
     static final long AFTER_DELETE_WAIT_MS = 3000;
     /** Wait between two create attempts. */
     static final long CREATE_RETRY_INTERVAL_MS = 1000;
+    /**
+     * How many creates in a row must find the topic before it is deleted. The admin requests
+     * alternate between the brokers, so a create answered from stale metadata is followed by one
+     * that lands on the broker which knows the topic is gone.
+     */
+    static final int CREATE_FAILURES_BEFORE_DELETE = 3;
     /** Wait between two delete attempts. */
     static final long DELETE_RETRY_INTERVAL_MS = 1000;
 
@@ -66,6 +77,9 @@ public final class TopicReset {
     public interface Sleeper {
         void sleep(long millis) throws InterruptedException;
     }
+
+    /** What the delete after failed creates established: the topic is deleted, or it was gone all along. */
+    private enum DeleteOutcome { DELETED, GONE }
 
     /** The production operations: existence and deletion through the Kafka admin, creation through Pulsar. */
     public static Admin viaKafkaAndPulsarAdmin(AdminClient kafkaAdmin, PulsarAdmin pulsarAdmin) {
@@ -106,6 +120,8 @@ public final class TopicReset {
             throw new IOException("failed to delete the existing topic " + topic + ", abort test", e);
         }
 
+        boolean gone = false;
+        int findings = 0;
         for (int attempt = 1; attempt <= createAttempts; attempt++) {
             try {
                 admin.create(topic, partitions);
@@ -114,20 +130,20 @@ public final class TopicReset {
                 throw e;
             } catch (Exception e) {
                 log.warn("create topic {} attempt {}/{} failed: {}", topic, attempt, createAttempts, e.getMessage());
-                if (!deleted) {
-                    // The listing can come back empty while the broker is cut off from the
-                    // metadata store, which reads as "no such topic". A create that finds the
-                    // topic there proves it is: delete it now, once, and carry on.
+                if (!deleted && !gone && ++findings >= CREATE_FAILURES_BEFORE_DELETE) {
                     try {
-                        deleteWhenHosted(admin, topic, sleeper);
-                        sleeper.sleep(AFTER_DELETE_WAIT_MS);
+                        if (deleteWhatTheCreateFound(admin, topic, sleeper) == DeleteOutcome.DELETED) {
+                            sleeper.sleep(AFTER_DELETE_WAIT_MS);
+                            deleted = true;
+                        } else {
+                            gone = true;
+                        }
                     } catch (InterruptedException ie) {
                         throw ie;
                     } catch (Exception de) {
                         throw new IOException(
                                 "failed to delete the existing topic " + topic + ", abort test", de);
                     }
-                    deleted = true;
                     continue;
                 }
                 if (attempt < createAttempts) {
@@ -135,7 +151,37 @@ public final class TopicReset {
                 }
             }
         }
-        throw new IOException("failed to create topic " + topic + " after " + createAttempts + " attempts, abort test");
+        throw new IOException("failed to create topic " + topic + " after " + createAttempts + " attempts, abort test"
+                + (gone ? ": the cluster no longer has the topic, but a broker still answers that it exists" : ""));
+    }
+
+    /**
+     * Deletes a topic that the creates keep finding although the listing did not show it. The
+     * listing only sees a topic's partitions, so what is left may be the topic's metadata alone:
+     * one delete clears it. A delete that finds nobody hosting the topic leaves two possibilities.
+     * The listing showing the partitions means the topic is there and only not served yet, so it
+     * is waited for like any other. The listing showing nothing means the topic is gone and the
+     * creates are answered from stale metadata: nothing is left to delete.
+     */
+    private static DeleteOutcome deleteWhatTheCreateFound(Admin admin, String topic, Sleeper sleeper)
+            throws Exception {
+        try {
+            admin.delete(topic);
+            return DeleteOutcome.DELETED;
+        } catch (InterruptedException e) {
+            throw e;
+        } catch (Exception e) {
+            if (!isNotHosted(e)) {
+                throw e;
+            }
+        }
+        if (admin.exists(topic)) {
+            deleteWhenHosted(admin, topic, sleeper);
+            return DeleteOutcome.DELETED;
+        }
+        log.warn("topic {} is gone from the cluster, but a broker still answers that it exists; "
+                + "carrying on with the create", topic);
+        return DeleteOutcome.GONE;
     }
 
     /**
