@@ -17,6 +17,7 @@ import static com.ascentsream.tests.kop.common.Constants.DATA_ROOT_PATH;
 import static com.ascentsream.tests.kop.common.KafkaClientUtils.getKafkaProducer;
 import com.ascentsream.tests.kop.common.ConsumerGroupsCli;
 import com.ascentsream.tests.kop.common.CompactionFodder;
+import com.ascentsream.tests.kop.common.HarnessMain;
 import com.ascentsream.tests.kop.common.TopicReset;
 import com.ascentsream.tests.kop.common.DataUtil;
 import com.ascentsream.tests.kop.common.KafkaClientUtils;
@@ -47,7 +48,11 @@ import org.slf4j.LoggerFactory;
 public class AtLeastOnceMessaging {
     private static final Logger log = LoggerFactory.getLogger(AtLeastOnceMessaging.class);
 
-    public static void main(String[] args) throws ExecutionException, InterruptedException, IOException {
+    public static void main(String[] args) {
+        HarnessMain.run(log, () -> run(args));
+    }
+
+    private static boolean run(String[] args) throws ExecutionException, InterruptedException, IOException {
         long startTime = System.currentTimeMillis();
         String originMsgFile = DATA_ROOT_PATH + "/chao_test/origin/" + "messaging-key.csv";
         String consumerMsgFile = DATA_ROOT_PATH+ "/chao_test/at-least-once/consumer/" + "revive-messaging.csv";
@@ -150,8 +155,9 @@ public class AtLeastOnceMessaging {
             }
             pulsarAdmin.close();
         } catch (Exception e) {
+            // the verdict is already logged above; a failed cleanup must not replace it
             log.error("clean resource error, ", e);
-            System.exit(1);
         }
+        return checkSuc;
     }
 }

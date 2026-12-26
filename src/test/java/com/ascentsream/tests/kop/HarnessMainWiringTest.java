@@ -18,25 +18,31 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 import org.junit.jupiter.api.Test;
 
 /**
- * Every harness main has to end its JVM when the harness ends. The clients keep non-daemon
- * threads, so a main that simply returns - or dies - can leave the process, and with it the
- * test pod, alive until the job's timeout (2026-12-23: 52 minutes of a runner). A main either
- * exits itself or runs through {@code HarnessMain}; this reads the sources so that a main
- * added without either cannot go unnoticed.
+ * Every harness main has to end its JVM when the harness ends - on the failing path too. The
+ * clients keep non-daemon threads, so a main that returns, or dies with an uncaught
+ * exception, can leave the process, and with it the test pod, alive until the job's
+ * timeout (2026-12-23: 52 minutes of a runner; 2026-12-25: 49 minutes of another). A main
+ * either runs through {@code HarnessMain} or wraps its whole body in a try/catch that
+ * exits; this reads the sources so that a main that does neither cannot go unnoticed.
+ *
+ * <p>Looking for a {@code System.exit} anywhere in the file is not enough: the two mains
+ * that hung on 2026-12-25 both had one, in the catch that cleans up resources - which an
+ * exception out of the test body never reaches, because {@code main} declared it.
  */
 class HarnessMainWiringTest {
 
     private static final Path SOURCES = Path.of("src/main/java/com/ascentsream/tests/kop");
 
     @Test
-    void everyMainEndsItsJvmItselfOrRunsThroughHarnessMain() throws IOException {
-        List<String> leftAlive = new java.util.ArrayList<>();
+    void everyMainEndsItsJvmWhenTheHarnessThrows() throws IOException {
+        List<String> leftAlive = new ArrayList<>();
         try (Stream<Path> files = Files.list(SOURCES)) {
             for (Path file : files.filter(path -> path.toString().endsWith(".java"))
                     .collect(Collectors.toList())) {
@@ -44,13 +50,29 @@ class HarnessMainWiringTest {
                 if (!source.contains("public static void main(")) {
                     continue;
                 }
-                if (!source.contains("HarnessMain.run(") && !source.contains("System.exit(")) {
+                if (!runsThroughHarnessMain(source) && !mainCatchesEverything(source)) {
                     leftAlive.add(file.getFileName().toString());
                 }
             }
         }
 
         assertTrue(leftAlive.isEmpty(),
-                "harness mains that leave their JVM alive when the harness ends: " + leftAlive);
+                "harness mains that leave their JVM alive when the harness throws: " + leftAlive);
+    }
+
+    private static boolean runsThroughHarnessMain(String source) {
+        return source.contains("HarnessMain.run(");
+    }
+
+    /**
+     * {@code main} declares no checked exception. Whatever checked exception the harness
+     * throws is then caught inside {@code main}, which is where these mains exit the JVM;
+     * a {@code main} that declares one hands the exception to the JVM, and the clients'
+     * non-daemon threads keep the process alive.
+     */
+    private static boolean mainCatchesEverything(String source) {
+        int signature = source.indexOf("public static void main(");
+        int bodyStart = source.indexOf('{', signature);
+        return !source.substring(signature, bodyStart).contains("throws");
     }
 }
