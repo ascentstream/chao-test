@@ -54,38 +54,20 @@ runs:
         echo "pre-pull failed after 5 attempts; letting kind-action try"
       shell: bash
 
-    - name: Pre-install kind CLI (download corruption guard)
-      # helm/kind-action downloads kind from GitHub releases WITHOUT validating
-      # the payload: under runner-IP rate limiting (big loop reruns, 2026-12-19)
-      # a 403 HTML error page was saved AS the kind binary and executed
-      # (".logo: command not found" storm, cluster creation died). Pre-install
-      # with bounded retries and an ELF/runnable check; kind-action reuses a
-      # kind that is already on PATH.
-      run: |
-        if command -v kind >/dev/null 2>&1 && kind version >/dev/null 2>&1; then
-          echo "kind already installed: $(kind version)"; exit 0
-        fi
-        ver=v0.17.0
-        for i in 1 2 3 4 5; do
-          echo "download attempt $i"
-          if curl -fsSL --connect-timeout 15 -o /tmp/kind \
-              "https://github.com/kubernetes-sigs/kind/releases/download/${ver}/kind-linux-amd64"; then
-            if file /tmp/kind | grep -q 'ELF' && chmod +x /tmp/kind && /tmp/kind version >/dev/null 2>&1; then
-              sudo install -m 0755 /tmp/kind /usr/local/bin/kind
-              echo "installed $(kind version)"
-              exit 0
-            fi
-            echo "payload failed validation (not an ELF or not runnable); retrying"
-          fi
-          sleep $((i * 15))
-        done
-        echo "pre-install failed after 5 attempts; letting kind-action try its own download"
+    - name: Guard the kind that kind-action will run
+      # helm/kind-action runs one fixed file out of the runner's tool cache and installs it
+      # unchecked when it is missing: under rate limiting an HTML error page became "kind",
+      # kept for every later job on that runner host (2026-12-19, 2026-12-26). The guard
+      # looks at that file, not at kind on PATH, which kind-action does not use.
+      run: bash ${{ inputs.repo-path }}/scripts/kind-cache-guard.sh
       shell: bash
 
     - name: Create kind cluster
       uses: helm/kind-action@v1.5.0
       with:
         cluster_name: kind
+        # the version scripts/kind-cache-guard.sh checks in the tool cache; change both
+        version: v0.17.0
         kubectl_version: v1.25.5
 
     - name: Deploy asp-platform
