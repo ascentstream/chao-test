@@ -30,7 +30,42 @@ check_zookeeper_reachability() {
   done
 }
 
-# Waits until every platform pod is Ready again and every broker can reach ZooKeeper.
+# Pods Ready is not the same as brokers able to find each other. Brokers address each
+# other by per-pod name, and right after a restart that name still answers "not found"
+# for a while after the pod is Ready (2026-12-26, cold restart before the durability
+# replay: 5 and 11 seconds after Ready) - and every JVM that asked remembers the answer
+# for 10 s. A reader started in that window waits that long for its coordinator.
+check_brokers_addressable() {
+  local label=${1:-after the chaos}
+  local pods names pod round failed
+  pods=$(kubectl -n "$APP_NS" get pods -l 'cluster=pulsar-asp,component=broker,!job-name' -o name)
+  names=""
+  for pod in $pods; do
+    names="$names ${pod#pod/}.pulsar-asp-broker-headless.$APP_NS.svc.cluster.local"
+  done
+  for round in $(seq 1 30); do
+    failed=""
+    for pod in $pods; do
+      pod=${pod#pod/}
+      # opening the binary port by name goes through the same resolver the broker's JVM uses
+      if ! kubectl -n "$APP_NS" exec "$pod" -- bash -c \
+          "for name in$names; do timeout 3 bash -c \"echo > /dev/tcp/\$name/6650\" 2>/dev/null || exit 1; done" \
+          >/dev/null 2>&1; then
+        failed="$failed $pod"
+      fi
+    done
+    [ -z "$failed" ] && return 0
+    if [ "$round" -eq 1 ]; then
+      echo "brokers not yet reachable by name, waiting (30 tries, 2 s apart):$failed"
+    fi
+    [ "$round" -lt 30 ] && sleep 2
+  done
+  echo "ERROR:$failed cannot reach every broker by its per-pod name $label"
+  return 1
+}
+
+# Waits until every platform pod is Ready again and every broker can reach ZooKeeper
+# and the other brokers by name.
 # The !job-name selector: the platform's init Jobs (e.g. bookie-bk-init) leave a Completed
 # pod behind that carries the cluster label but is never Ready.
 wait_platform_ready() {
@@ -43,6 +78,7 @@ wait_platform_ready() {
     return 1
   fi
   check_zookeeper_reachability "$label" || return 1
+  check_brokers_addressable "$label" || return 1
 }
 
 # The chaos of a finished Workflow is over, but the Workflow object stays, and leftover

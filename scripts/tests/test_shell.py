@@ -15,6 +15,7 @@ SCRIPTS = Path(__file__).resolve().parents[1]
 
 KUBECTL = r"""#!/usr/bin/env bash
 echo "kubectl $*" >> "$STUB_DIR/kube.log"
+echo "kubectl $*" >> "$STUB_DIR/order.log"
 case "$*" in
   "-n pulsar-cluster get pods"|"get pod -n pulsar-cluster")
     echo "pulsar-asp-broker-0   1/1   Running";;
@@ -22,6 +23,12 @@ case "$*" in
     printf 'pod/pulsar-asp-broker-0\npod/pulsar-asp-broker-1\n';;
   "-n pulsar-cluster get pod pulsar-asp-broker-0 -o jsonpath="*) echo "broker0@sha256:image0";;
   "-n pulsar-cluster get pod pulsar-asp-broker-1 -o jsonpath="*) echo "broker1@sha256:image1";;
+  "-n pulsar-cluster exec pulsar-asp-broker-"*" -- bash -c "*broker-headless*)
+    # the by-name check: the first STUB_NAME_UNRESOLVED_CHECKS of them find a name that is not there
+    echo "kubectl $*" >> "$STUB_DIR/dns.log"
+    earlier=$(( $(wc -l < "$STUB_DIR/dns.log") - 1 ))
+    [ "$earlier" -ge "${STUB_NAME_UNRESOLVED_CHECKS:-0}" ] && exit 0
+    exit 1;;
   "-n pulsar-cluster exec pulsar-asp-broker-0 -- bash -c"*) exit "${STUB_ZK_RC_0:-0}";;
   "-n pulsar-cluster exec pulsar-asp-broker-1 -- bash -c"*) exit "${STUB_ZK_RC_1:-0}";;
   "-n pulsar-cluster exec pulsar-asp-broker-0 -- sh -c "*)
@@ -82,6 +89,7 @@ esac
 RUN_CHAO_TEST = r"""#!/usr/bin/env bash
 # the stub of the harness launcher: counts its calls and leaves the pod's output behind
 echo "run SKIP_HELPERS=$SKIP_HELPERS GROUP_ID=$GROUP_ID MAIN_CLASS=$MAIN_CLASS TOPIC=$TOPIC" >> "$STUB_DIR/calls.log"
+echo "launch $MAIN_CLASS" >> "$STUB_DIR/order.log"
 runs=$(wc -l < "$STUB_DIR/calls.log" | tr -d ' ')
 if [ "${MAIN_CLASS:-}" = "com.ascentsream.tests.kop.ReplayConsumerMessaging" ]; then
   if [ -n "${STUB_REPLAY_FAIL:-}" ]; then
@@ -119,7 +127,7 @@ class Cluster:
         self.write_stub("docker", DOCKER)
         self.write_stub(
             "sleep",
-            '#!/usr/bin/env bash\necho "$@" >> "$STUB_DIR/sleep.log"\nexit 0\n',
+            '#!/usr/bin/env bash\necho "$@" >> "$STUB_DIR/sleep.log"\necho "sleep $*" >> "$STUB_DIR/order.log"\nexit 0\n',
         )
         self.write_stub("zip", ZIP)
         for name, body in (
@@ -876,6 +884,77 @@ class TestRunDurability:
         assert "chao test result : false" in (
             cluster.repo / "iterations/iter-2.log"
         ).read_text(encoding="utf-8")
+
+
+class TestPlatformReady:
+    """What `wait_platform_ready` waits for once the pods are Ready."""
+
+    REPLAY = "com.ascentsream.tests.kop.ReplayConsumerMessaging"
+    BY_NAME = "broker-headless"
+
+    def test_ready_pods_are_not_enough_until_each_broker_reaches_the_others_by_name(
+        self, cluster: Cluster
+    ) -> None:
+        # 2026-12-26, cold restart before the durability replay: 5 and 11 seconds after the
+        # broker was Ready its per-pod name still did not resolve, and every JVM that asked
+        # remembered that for 10 s - the replay's consumer joined its group half a second
+        # after its patience had run out.
+        done = cluster.run(
+            "run-durability.sh",
+            "eo-chaos-durability",
+            "deploy/x.yaml",
+            STUB_NAME_UNRESOLVED_CHECKS="5",
+        )
+
+        assert done.returncode == 0, done.stderr
+        assert "durability-summary: produce=true replay=true" in done.stdout
+        assert "not yet reachable by name, waiting (30 tries, 2 s apart)" in done.stdout
+        order = cluster.logged("order.log")
+        checks = [i for i, call in enumerate(order) if self.BY_NAME in call]
+        replay = next(
+            i for i, call in enumerate(order) if f"launch {self.REPLAY}" in call
+        )
+        assert len(checks) == 8, (
+            "a round passes only once every broker got through: the first five checks find "
+            "the name missing, so three rounds of two fail and the fourth is clean"
+        )
+        assert max(checks) < replay, "nothing starts before every broker got through"
+        assert (
+            sum(call == "sleep 2" for call in order) == 3
+        ), "a wait after each round that found a name missing"
+        assert (
+            done.stdout.count("not yet reachable by name") == 1
+        ), "said once, not per round"
+
+    def test_a_broker_that_stays_unreachable_by_name_is_a_cluster_that_did_not_recover(
+        self, cluster: Cluster
+    ) -> None:
+        done = cluster.run(
+            "run-durability.sh",
+            "eo-chaos-durability",
+            "deploy/x.yaml",
+            STUB_NAME_UNRESOLVED_CHECKS="1000",
+        )
+
+        assert done.returncode == 2
+        assert (
+            "durability-summary: produce=true replay=not-run (cluster did not recover)"
+            in (done.stdout)
+        )
+        assert "cannot reach every broker by its per-pod name" in done.stdout
+        assert calls_of(cluster, self.REPLAY) == [], "nothing reads a cluster like that"
+        checks = [call for call in cluster.logged("kube.log") if self.BY_NAME in call]
+        assert len(checks) == 60, "thirty rounds of two brokers, then it gives up"
+
+    def test_brokers_that_find_each_other_at_once_cost_no_wait(
+        self, cluster: Cluster
+    ) -> None:
+        done = cluster.run("run-durability.sh", "eo-chaos-durability", "deploy/x.yaml")
+
+        assert done.returncode == 0, done.stderr
+        assert "not yet reachable by name" not in done.stdout
+        order = cluster.logged("order.log")
+        assert sum(self.BY_NAME in call for call in order) == 2, "one check per broker"
 
 
 class TestRunBaseline:
