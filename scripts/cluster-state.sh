@@ -30,6 +30,40 @@ check_zookeeper_reachability() {
   done
 }
 
+# How long the StatefulSet may take to recreate deleted brokers.
+BROKERS_BACK_TIMEOUT=${BROKERS_BACK_TIMEOUT:-120}
+
+# `kubectl delete pod` returns once the old pods are gone; the StatefulSet creates the
+# replacements a moment later. A readiness wait that lists the pods before then does not
+# follow the new ones: it confirmed the other seven and returned after 0.8 s, and the
+# ZooKeeper probe that came next failed within 0.14 s - too fast to have run inside the
+# broker - and was reported as "cannot reach ZooKeeper" (2026-12-28, cold restart before
+# the durability replay).
+wait_for_brokers() {
+  local expected=$1 seen said=0
+  local deadline=$((SECONDS + BROKERS_BACK_TIMEOUT))
+  # an empty listing is not a cluster without brokers: waiting for none returns at once
+  if [ "$expected" -le 0 ]; then
+    echo "ERROR: no broker pod was listed before the restart"
+    return 1
+  fi
+  while :; do
+    seen=$(kubectl -n "$APP_NS" get pods -l 'cluster=pulsar-asp,component=broker,!job-name' \
+        -o name 2>/dev/null | wc -l | tr -d ' ')
+    [ "$seen" -ge "$expected" ] && return 0
+    if [ "$SECONDS" -ge "$deadline" ]; then
+      echo "ERROR: only $seen of the $expected deleted brokers are listed after ${BROKERS_BACK_TIMEOUT}s"
+      return 1
+    fi
+    if [ "$said" -eq 0 ]; then
+      echo "waiting for the $expected deleted brokers to be recreated " \
+           "(up to ${BROKERS_BACK_TIMEOUT}s, 1 s apart)"
+      said=1
+    fi
+    sleep 1
+  done
+}
+
 # Pods Ready is not the same as brokers able to find each other. Brokers address each
 # other by per-pod name, and right after a restart that name still answers "not found"
 # for a while after the pod is Ready (2026-12-26, cold restart before the durability

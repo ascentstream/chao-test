@@ -20,6 +20,15 @@ case "$*" in
   "-n pulsar-cluster get pods"|"get pod -n pulsar-cluster")
     echo "pulsar-asp-broker-0   1/1   Running";;
   "-n pulsar-cluster get pods -l cluster=pulsar-asp,component=broker,!job-name -o name")
+    if [ -f "$STUB_DIR/brokers-deleted" ]; then
+      # the StatefulSet recreates the pods a moment after the delete: the first
+      # STUB_BROKERS_ABSENT_LISTINGS listings after it find none
+      echo listed >> "$STUB_DIR/brokers-deleted"
+      later=$(( $(wc -l < "$STUB_DIR/brokers-deleted") - 2 ))
+      [ "$later" -lt "${STUB_BROKERS_ABSENT_LISTINGS:-0}" ] && exit 0
+    elif [ -n "${STUB_NO_BROKERS_BEFORE_DELETE:-}" ]; then
+      exit 0
+    fi
     printf 'pod/pulsar-asp-broker-0\npod/pulsar-asp-broker-1\n';;
   "-n pulsar-cluster get pod pulsar-asp-broker-0 -o jsonpath="*) echo "broker0@sha256:image0";;
   "-n pulsar-cluster get pod pulsar-asp-broker-1 -o jsonpath="*) echo "broker1@sha256:image1";;
@@ -39,7 +48,8 @@ case "$*" in
     echo "sha1  /pulsar/protocols/pulsar-protocol-handler-kafka-4.0.15.0.nar";;
   "-n chaos-mesh delete workflow asp-platform"*) exit 0;;
   "-n chaos-mesh get podchaos,networkchaos,stresschaos,iochaos --no-headers") exit 0;;
-  "-n pulsar-cluster delete pod -l cluster=pulsar-asp,component=broker") exit 0;;
+  "-n pulsar-cluster delete pod -l cluster=pulsar-asp,component=broker")
+    echo deleted > "$STUB_DIR/brokers-deleted"; exit 0;;
   "-n pulsar-cluster delete pod chao-test"*) exit 0;;
   "-n pulsar-cluster wait pod -l cluster=pulsar-asp,!job-name --for=condition=Ready --timeout=300s")
     exit "${STUB_WAIT_RC:-0}";;
@@ -954,6 +964,98 @@ class TestPlatformReady:
         assert "not yet reachable by name" not in done.stdout
         order = cluster.logged("order.log")
         assert sum(self.BY_NAME in call for call in order) == 2, "one check per broker"
+
+    BROKERS = "get pods -l cluster=pulsar-asp,component=broker,!job-name -o name"
+    DELETE = (
+        "kubectl -n pulsar-cluster delete pod -l cluster=pulsar-asp,component=broker"
+    )
+    READY_WAIT = (
+        "kubectl -n pulsar-cluster wait pod -l cluster=pulsar-asp,!job-name "
+        "--for=condition=Ready --timeout=300s"
+    )
+
+    def test_brokers_recreated_after_the_delete_are_waited_for(
+        self, cluster: Cluster
+    ) -> None:
+        # 2026-12-28, attempt 16: the delete returned once the old pods were gone and the
+        # readiness wait listed the pods before the StatefulSet had recreated the two
+        # brokers. It confirmed the other seven and returned after 0.8 s; the ZooKeeper
+        # probe that came next failed within 0.14 s - too fast to have run inside the
+        # broker - and was reported as "cannot reach ZooKeeper". The replay never ran.
+        done = cluster.run(
+            "run-durability.sh",
+            "eo-chaos-durability",
+            "deploy/x.yaml",
+            STUB_BROKERS_ABSENT_LISTINGS="2",
+        )
+
+        assert done.returncode == 0, done.stderr
+        assert "durability-summary: produce=true replay=true" in done.stdout
+        order = cluster.logged("order.log")
+        listings = [i for i, call in enumerate(order) if self.BROKERS in call]
+        assert len(listings) == 6, (
+            "the brokers are counted before the delete, then until the two are back "
+            "(two listings find none), then once by the ZooKeeper probe and once by the "
+            "by-name check"
+        )
+        wait = order.index(self.READY_WAIT)
+        assert (
+            wait > listings[3]
+        ), "the readiness wait starts only once the brokers are back"
+        delete = order.index(self.DELETE)
+        between = order[delete:wait]
+        assert (
+            sum(call == "sleep 1" for call in between) == 2
+        ), "a second after each listing that found none"
+        assert (
+            done.stdout.count("waiting for the 2 deleted brokers to be recreated") == 1
+        ), "said once, not per listing"
+
+    def test_brokers_that_never_come_back_stop_the_job(self, cluster: Cluster) -> None:
+        done = cluster.run(
+            "run-durability.sh",
+            "eo-chaos-durability",
+            "deploy/x.yaml",
+            # unreachable on purpose: the stubbed sleep does not pass time, so the loop
+            # spins, and a knob it could reach would let the brokers "come back" in time
+            STUB_BROKERS_ABSENT_LISTINGS="999999999",
+            BROKERS_BACK_TIMEOUT="3",
+        )
+
+        assert done.returncode == 2
+        assert (
+            "durability-summary: produce=true replay=not-run (cluster did not recover)"
+            in done.stdout
+        )
+        assert "ERROR: only 0 of the 2 deleted brokers are listed" in done.stdout
+        assert calls_of(cluster, self.REPLAY) == [], "nothing reads a cluster like that"
+
+    def test_no_broker_listed_before_the_restart_is_not_waited_away(
+        self, cluster: Cluster
+    ) -> None:
+        # An empty listing is not a cluster without brokers - phase one has just produced
+        # through them. Waiting for "none" would return at once and switch the wait off.
+        done = cluster.run(
+            "run-durability.sh",
+            "eo-chaos-durability",
+            "deploy/x.yaml",
+            STUB_NO_BROKERS_BEFORE_DELETE="1",
+        )
+
+        assert done.returncode == 2
+        assert "ERROR: no broker pod was listed before the restart" in done.stdout
+        assert calls_of(cluster, self.REPLAY) == [], "nothing reads a cluster like that"
+
+    def test_brokers_recreated_at_once_cost_no_wait(self, cluster: Cluster) -> None:
+        done = cluster.run("run-durability.sh", "eo-chaos-durability", "deploy/x.yaml")
+
+        assert done.returncode == 0, done.stderr
+        order = cluster.logged("order.log")
+        between = order[order.index(self.DELETE) : order.index(self.READY_WAIT)]
+        assert not any(
+            call.startswith("sleep") for call in between
+        ), "the brokers are back by the time the delete returns: nothing to wait for"
+        assert "deleted brokers to be recreated" not in done.stdout
 
 
 class TestRunBaseline:

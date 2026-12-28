@@ -83,8 +83,10 @@ drop_chaos
 
 # ---------- phase 2: restart every broker, then replay from the beginning ----------
 echo "restarting every broker ($(date -u +%H:%M:%SZ))"
+brokers=$(kubectl -n "$APP_NS" get pods -l 'cluster=pulsar-asp,component=broker,!job-name' \
+    -o name | wc -l | tr -d ' ')
 kubectl -n "$APP_NS" delete pod -l 'cluster=pulsar-asp,component=broker'
-if ! wait_platform_ready "after the cold restart"; then
+if ! wait_for_brokers "$brokers" || ! wait_platform_ready "after the cold restart"; then
   echo "durability-summary: produce=true replay=not-run (cluster did not recover)"
   exit 2
 fi
