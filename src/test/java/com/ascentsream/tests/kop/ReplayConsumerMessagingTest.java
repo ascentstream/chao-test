@@ -17,12 +17,17 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import com.ascentsream.tests.kop.common.ReadProgress;
 import com.ascentsream.tests.kop.common.SetCheck;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicLong;
+import org.apache.kafka.clients.consumer.ConsumerRebalanceListener;
+import org.apache.kafka.common.TopicPartition;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -36,6 +41,8 @@ import org.junit.jupiter.api.io.TempDir;
 class ReplayConsumerMessagingTest {
 
     private static final String TOPIC = "transaction-1";
+    /** The replay's idle patience, as in the main. */
+    private static final long IDLE_MS = 30_000;
 
     @TempDir
     Path tempDir;
@@ -127,5 +134,55 @@ class ReplayConsumerMessagingTest {
                 ReplayConsumerMessaging.readOriginals(tempDir.resolve("nowhere"), new String[] {TOPIC});
 
         assertEquals(Collections.emptyMap(), originals);
+    }
+
+    @Test
+    void theIdleClockStartsWhenTheConsumerIsGivenItsPartitions() {
+        // 2026-12-26, cold-restart replay: the consumer joined its group 0.2 s after the 30 idle
+        // seconds had run out, and the replay reported that nothing had survived the restart
+        AtomicLong now = new AtomicLong();
+        ReadProgress progress = new ReadProgress(now::get);
+        ConsumerRebalanceListener listener = ReplayConsumerMessaging.readinessListener(progress);
+        TopicPartition partition = new TopicPartition(TOPIC, 0);
+
+        now.set(600_000);
+        assertFalse(progress.idleFor(IDLE_MS), "ten minutes without partitions is no silence");
+        listener.onPartitionsAssigned(List.of(partition));
+        now.set(629_999);
+        assertFalse(progress.idleFor(IDLE_MS));
+        now.set(630_000);
+        assertTrue(progress.idleFor(IDLE_MS), "thirty seconds of silence since the assignment");
+
+        listener.onPartitionsRevoked(List.of(partition));
+        assertFalse(progress.idleFor(IDLE_MS), "nothing can arrive without partitions");
+        now.set(900_000);
+        listener.onPartitionsAssigned(List.of(partition));
+        assertFalse(progress.idleFor(IDLE_MS), "the patience starts again with the assignment");
+    }
+
+    @Test
+    void anEmptyAssignmentDoesNotStartTheIdleClock() {
+        AtomicLong now = new AtomicLong();
+        ReadProgress progress = new ReadProgress(now::get);
+
+        ReplayConsumerMessaging.readinessListener(progress).onPartitionsAssigned(List.of());
+        now.set(600_000);
+
+        assertFalse(progress.idleFor(IDLE_MS), "a consumer holding no partition can never read");
+    }
+
+    @Test
+    void theReplaySubscribesWithThatListenerAndAsksTheProgressBeforeItEndsTheLog()
+            throws Exception {
+        // laid out on one line: how the calls are wrapped must not decide the test
+        String source = Files.readString(Path.of(
+                "src/main/java/com/ascentsream/tests/kop/ReplayConsumerMessaging.java"))
+                .replaceAll("\\s+", " ");
+
+        assertTrue(source.contains("consumer.subscribe(Arrays.asList(topics), readinessListener(progress))"),
+                "the consumer is subscribed with the listener that notes its partitions");
+        assertTrue(source.contains("if (progress.idleFor(IDLE_EXIT_MS)) {"),
+                "the log is called ended only on the progress' word");
+        assertTrue(source.contains("progress.advanced();"), "a poll with records counts as progress");
     }
 }

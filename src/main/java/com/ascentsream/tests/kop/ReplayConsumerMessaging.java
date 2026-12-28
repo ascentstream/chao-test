@@ -20,18 +20,23 @@ import com.ascentsream.tests.kop.common.DataUtil;
 import com.ascentsream.tests.kop.common.HarnessMain;
 import com.ascentsream.tests.kop.common.KafkaClientUtils;
 import com.ascentsream.tests.kop.common.PulsarClientUtils;
+import com.ascentsream.tests.kop.common.ReadProgress;
 import com.ascentsream.tests.kop.common.SetCheck;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.time.Duration;
+import java.util.Arrays;
+import java.util.Collection;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicInteger;
+import org.apache.kafka.clients.consumer.ConsumerRebalanceListener;
 import org.apache.kafka.clients.consumer.ConsumerRecord;
 import org.apache.kafka.clients.consumer.ConsumerRecords;
 import org.apache.kafka.clients.consumer.KafkaConsumer;
+import org.apache.kafka.common.TopicPartition;
 import org.apache.pulsar.client.admin.PulsarAdmin;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -99,10 +104,10 @@ public class ReplayConsumerMessaging {
         StringBuilder csv = new StringBuilder("partition,offset,value,topic\n");
         AtomicInteger receivedTotal = new AtomicInteger();
         long start = System.currentTimeMillis();
-        long lastRecordAt = System.currentTimeMillis();
+        ReadProgress progress = new ReadProgress(System::currentTimeMillis);
         try (KafkaConsumer<String, Integer> consumer =
                      KafkaClientUtils.getKafkaConsumer(bootstrapServers, group, true)) {
-            consumer.subscribe(java.util.Arrays.asList(topics));
+            consumer.subscribe(Arrays.asList(topics), readinessListener(progress));
             while (true) {
                 long waited = System.currentTimeMillis() - start;
                 if (waited > maxWaitingTime * 1000) {
@@ -111,13 +116,13 @@ public class ReplayConsumerMessaging {
                 }
                 ConsumerRecords<String, Integer> records = consumer.poll(Duration.ofMillis(500));
                 if (records.isEmpty()) {
-                    if (System.currentTimeMillis() - lastRecordAt >= IDLE_EXIT_MS) {
+                    if (progress.idleFor(IDLE_EXIT_MS)) {
                         log.info("no new records for {} s - end of the log", IDLE_EXIT_MS / 1000);
                         break;
                     }
                     continue;
                 }
-                lastRecordAt = System.currentTimeMillis();
+                progress.advanced();
                 for (ConsumerRecord<String, Integer> record : records) {
                     received.computeIfAbsent(record.topic(), __ -> new HashMap<>())
                             .merge(record.value(), 1L, Long::sum);
@@ -150,6 +155,30 @@ public class ReplayConsumerMessaging {
         }
         pulsarAdmin.close();
         return checkSuc;
+    }
+
+    /**
+     * Notes in the progress what the group did to this consumer's partitions. The idle clock
+     * must not run before there is something to read from: right after a cold restart the
+     * consumer can wait half a minute for its coordinator to load, and that wait is no sign
+     * of an empty log.
+     */
+    static ConsumerRebalanceListener readinessListener(ReadProgress progress) {
+        return new ConsumerRebalanceListener() {
+            @Override
+            public void onPartitionsAssigned(Collection<TopicPartition> partitions) {
+                if (!partitions.isEmpty()) {
+                    log.info("replay consumer was given {} partitions; the idle clock starts here",
+                            partitions.size());
+                    progress.assigned();
+                }
+            }
+
+            @Override
+            public void onPartitionsRevoked(Collection<TopicPartition> partitions) {
+                progress.revoked();
+            }
+        };
     }
 
     /**
