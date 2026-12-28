@@ -896,9 +896,8 @@ class TestPlatformReady:
         self, cluster: Cluster
     ) -> None:
         # 2026-12-26, cold restart before the durability replay: 5 and 11 seconds after the
-        # broker was Ready its per-pod name still did not resolve, and every JVM that asked
-        # remembered that for 10 s - the replay's consumer joined its group half a second
-        # after its patience had run out.
+        # broker was Ready its per-pod name still did not resolve - the replay's consumer
+        # joined its group half a second after its patience had run out.
         done = cluster.run(
             "run-durability.sh",
             "eo-chaos-durability",

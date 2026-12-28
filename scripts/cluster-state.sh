@@ -33,8 +33,9 @@ check_zookeeper_reachability() {
 # Pods Ready is not the same as brokers able to find each other. Brokers address each
 # other by per-pod name, and right after a restart that name still answers "not found"
 # for a while after the pod is Ready (2026-12-26, cold restart before the durability
-# replay: 5 and 11 seconds after Ready) - and every JVM that asked remembers the answer
-# for 10 s. A reader started in that window waits that long for its coordinator.
+# replay: 5 and 11 seconds after Ready). A reader started in that window waits that long
+# for its coordinator. A JVM keeps a failed lookup for a second only (the image sets
+# networkaddress.cache.negative.ttl=1), so nothing more is waited for once it resolves.
 check_brokers_addressable() {
   local label=${1:-after the chaos}
   local pods names pod round failed
@@ -47,7 +48,6 @@ check_brokers_addressable() {
     failed=""
     for pod in $pods; do
       pod=${pod#pod/}
-      # opening the binary port by name goes through the same resolver the broker's JVM uses
       if ! kubectl -n "$APP_NS" exec "$pod" -- bash -c \
           "for name in$names; do timeout 3 bash -c \"echo > /dev/tcp/\$name/6650\" 2>/dev/null || exit 1; done" \
           >/dev/null 2>&1; then
