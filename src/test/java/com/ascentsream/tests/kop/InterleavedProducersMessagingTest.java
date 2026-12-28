@@ -14,9 +14,13 @@
 package com.ascentsream.tests.kop;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import com.ascentsream.tests.kop.common.Arrivals;
+import com.ascentsream.tests.kop.common.SetCheck;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.List;
 import java.util.Map;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -27,6 +31,9 @@ import org.junit.jupiter.api.io.TempDir;
  * aborted by design or skipped with an unknown outcome.
  */
 class InterleavedProducersMessagingTest {
+
+    /** 2026-12-24T09:53:27.100Z. */
+    private static final long SENT_AT = 1798106007100L;
 
     @TempDir
     Path tempDir;
@@ -83,5 +90,40 @@ class InterleavedProducersMessagingTest {
                         batches.toString(), "interleave", "skip");
 
         assertEquals(Map.of("interleave", Map.of(11, 1L, 12, 1L)), unknown);
+    }
+
+    @Test
+    void aDuplicatedValueIsReportedWithWhereEachCopyArrived() {
+        // 2026-12-24: "visible twice: interleave/955 x2" stayed unclassified - the CSV that
+        // held the offsets was overwritten before anyone read it. The console line is the one
+        // thing a rerun cannot take away, so it has to carry the places.
+        Arrivals arrivals = new Arrivals();
+        arrivals.add("interleave", 955, 0, 1374, SENT_AT);
+        arrivals.add("interleave", 956, 0, 1375, SENT_AT);
+        arrivals.add("interleave", 955, 0, 1376, SENT_AT + 83000);
+        SetCheck.Outcome outcome = SetCheck.compare(Map.of("interleave", Map.of(955, 1L, 956, 1L)),
+                Map.of("interleave", Map.of(955, 2L, 956, 1L)));
+
+        assertEquals(List.of("visible twice: interleave/955 x2 - arrived at "
+                        + "partition 0 offset 1374 at 2026-12-24T09:53:27.100Z, "
+                        + "partition 0 offset 1376 at 2026-12-24T09:54:50.100Z"),
+                InterleavedProducersMessaging.duplicateFindings(outcome, arrivals));
+        assertTrue(InterleavedProducersMessaging.duplicateFindings(
+                SetCheck.compare(Map.of("interleave", Map.of(1, 1L)),
+                        Map.of("interleave", Map.of(1, 1L))), arrivals).isEmpty());
+    }
+
+    @Test
+    void theRunKeepsThePlaceOfEveryRecordItCounts() throws Exception {
+        // a place that was never kept reads as "arrived at" with nothing after it
+        // laid out on one line: how the call is wrapped must not decide the test
+        String source = Files.readString(Path.of(
+                "src/main/java/com/ascentsream/tests/kop/InterleavedProducersMessaging.java"))
+                .replaceAll("\\s+", " ");
+
+        assertTrue(source.contains("arrivals.add(record.topic(), record.value(), record.partition(), "
+                + "record.offset(), record.timestamp())"), "every received record has its place kept");
+        assertTrue(source.contains("duplicateFindings(outcome, arrivals)"),
+                "the duplicates are reported through the places");
     }
 }

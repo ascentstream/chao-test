@@ -15,6 +15,7 @@ package com.ascentsream.tests.kop;
 
 import static com.ascentsream.tests.kop.common.Constants.DATA_ROOT_PATH;
 
+import com.ascentsream.tests.kop.common.Arrivals;
 import com.ascentsream.tests.kop.common.CompactionFodder;
 import com.ascentsream.tests.kop.common.DataUtil;
 import com.ascentsream.tests.kop.common.HarnessMain;
@@ -28,6 +29,7 @@ import java.nio.file.Paths;
 import java.time.Duration;
 import java.util.Arrays;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -148,6 +150,7 @@ public class InterleavedProducersMessaging {
         int expectedTotal = (int) expectedTotalLong;
 
         Map<String, Map<Integer, Long>> received = new HashMap<>();
+        Arrivals arrivals = new Arrivals();
         AtomicInteger receivedTotal = new AtomicInteger();
         long verifyStart = System.currentTimeMillis();
         long lastRecordAt = System.currentTimeMillis();
@@ -173,6 +176,8 @@ public class InterleavedProducersMessaging {
                 for (ConsumerRecord<String, Integer> record : records) {
                     received.computeIfAbsent(record.topic(), __ -> new HashMap<>())
                             .merge(record.value(), 1L, Long::sum);
+                    arrivals.add(record.topic(), record.value(), record.partition(), record.offset(),
+                            record.timestamp());
                     csv.append(record.value()).append(',').append(record.topic()).append('\n');
                     receivedTotal.incrementAndGet();
                 }
@@ -190,7 +195,7 @@ public class InterleavedProducersMessaging {
         log.info("number of aborted-by-design records : {}", abortedPlanned);
         log.info("number of received records : {}", receivedTotal.get());
         outcome.missing().stream().limit(20).forEach(m -> log.warn("committed but never visible: {}", m));
-        outcome.duplicated().stream().limit(20).forEach(d -> log.warn("visible twice: {}", d));
+        duplicateFindings(outcome, arrivals).stream().limit(20).forEach(line -> log.warn("{}", line));
         outcome.foreign().stream().limit(20)
                 .forEach(f -> log.warn("visible although aborted or never committed: {}", f));
         log.info("sent msg : suc {}, failed {}, total {}.", committed, skipped, committed + skipped);
@@ -204,6 +209,13 @@ public class InterleavedProducersMessaging {
         kafkaAdmin.close(Duration.ofSeconds(10));
         pulsarAdmin.close();
         return checkSuc;
+    }
+
+    /** The console lines for the values that arrived more often than they were committed. */
+    static List<String> duplicateFindings(SetCheck.Outcome outcome, Arrivals arrivals) {
+        return outcome.duplicated().stream()
+                .map(d -> "visible twice: " + d + " - arrived at " + String.join(", ", arrivals.of(d)))
+                .toList();
     }
 
     /**
