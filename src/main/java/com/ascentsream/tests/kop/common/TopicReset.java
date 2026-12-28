@@ -78,7 +78,7 @@ public final class TopicReset {
         void sleep(long millis) throws InterruptedException;
     }
 
-    /** What the delete after failed creates established: the topic is deleted, or it was gone all along. */
+    /** What a delete came to: the topic was deleted, or the listing showed it gone. */
     private enum DeleteOutcome { DELETED, GONE }
 
     /** The production operations: existence and deletion through the Kafka admin, creation through Pulsar. */
@@ -110,9 +110,10 @@ public final class TopicReset {
         boolean deleted = false;
         try {
             if (admin.exists(topic)) {
-                deleteWhenHosted(admin, topic, sleeper);
+                // a delete the listing calls off is not one this run made: the create must
+                // still be able to ask for it again if it finds the topic there
+                deleted = deleteWhenHosted(admin, topic, sleeper) == DeleteOutcome.DELETED;
                 sleeper.sleep(AFTER_DELETE_WAIT_MS);
-                deleted = true;
             }
         } catch (InterruptedException e) {
             throw e;
@@ -175,9 +176,8 @@ public final class TopicReset {
                 throw e;
             }
         }
-        if (admin.exists(topic)) {
-            deleteWhenHosted(admin, topic, sleeper);
-            return DeleteOutcome.DELETED;
+        if (!isGone(admin, topic)) {
+            return deleteWhenHosted(admin, topic, sleeper);
         }
         log.warn("topic {} is gone from the cluster, but a broker still answers that it exists; "
                 + "carrying on with the create", topic);
@@ -185,26 +185,56 @@ public final class TopicReset {
     }
 
     /**
-     * Deletes the topic, waiting out the moments when no broker hosts it. Right after a broker
-     * was killed, the server answers a delete with "unknown topic or partition" until the
-     * bundle is owned again; on 2026-12-23 one such answer aborted an iteration of
-     * eo-chaos-interleave 31 seconds into the run. Any other failure is still final.
+     * Deletes the topic, waiting out the moments when no broker hosts it. "Nobody hosts this
+     * topic" is the server's answer to two different situations. Right after a broker was
+     * killed, the topic is there and only not served yet until the bundle is owned again; it is
+     * waited for (2026-12-23, eo-chaos-interleave: one such answer aborted an iteration 31
+     * seconds into the run). It is also what KoP answers a delete that ran past its one-second
+     * wait for it, though that delete runs to the end (2026-12-26, eo-chaos-interleave: the 28
+     * deletes that followed hit a topic that was already gone, and the run never reached the
+     * create). The listing tells the two apart: a topic it no longer shows is gone. A listing
+     * that cannot be answered proves nothing, and any other failure is still final. Returns what
+     * the delete came to, so that a topic the listing called off is not taken for deleted: the
+     * listing is one broker's answer, and a create that finds the topic must still be able to
+     * ask for its deletion again.
      */
-    private static void deleteWhenHosted(Admin admin, String topic, Sleeper sleeper) throws Exception {
+    private static DeleteOutcome deleteWhenHosted(Admin admin, String topic, Sleeper sleeper)
+            throws Exception {
         for (int attempt = 1; ; attempt++) {
             try {
                 admin.delete(topic);
-                return;
+                return DeleteOutcome.DELETED;
             } catch (InterruptedException e) {
                 throw e;
             } catch (Exception e) {
                 if (!isNotHosted(e) || attempt >= DELETE_ATTEMPTS) {
                     throw e;
                 }
+                if (isGone(admin, topic)) {
+                    log.warn("delete topic {} was answered like a topic nobody hosts, but the listing "
+                            + "no longer shows it: it is gone", topic);
+                    return DeleteOutcome.GONE;
+                }
                 log.warn("delete topic {} attempt {}/{}: no broker hosts it yet, retrying",
                         topic, attempt, DELETE_ATTEMPTS);
                 sleeper.sleep(DELETE_RETRY_INTERVAL_MS);
             }
+        }
+    }
+
+    /**
+     * Whether the listing no longer shows the topic. A listing that cannot be answered is taken
+     * as showing it: nothing may be created over a topic that might still be there.
+     */
+    private static boolean isGone(Admin admin, String topic) throws InterruptedException {
+        try {
+            return !admin.exists(topic);
+        } catch (InterruptedException e) {
+            throw e;
+        } catch (Exception e) {
+            log.warn("cannot tell whether topic {} is still there ({}); waiting as if it is",
+                    topic, e.getMessage());
+            return false;
         }
     }
 

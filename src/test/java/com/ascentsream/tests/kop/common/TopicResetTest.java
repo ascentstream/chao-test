@@ -59,20 +59,64 @@ class TopicResetTest {
         int staleCreatesLeft;
         /** How many more listings answer that the topic is not there. */
         int listingMissesLeft;
+        /**
+         * Once a delete was answered not-hosted, and while more such answers are pending, the
+         * listing cannot be answered.
+         */
+        boolean listingDownWhileUnhosted;
+        /** The same moment, as an interruption of the thread asking. */
+        boolean interruptOnUnhostedListing;
+        /** From this many attempted deletes on, the topic is gone for good. */
+        int goneAfterDeletes = -1;
+        /**
+         * Scripted listing answers, one letter per listing in order: T there, F not there,
+         * u unavailable, X an interruption of the thread asking. Empty: the cluster's real state.
+         */
+        String listingAnswers = "";
+        int deleteCalls;
+
+        /** Whether the cluster really has the topic. */
+        private boolean present() {
+            return exists && !(goneAfterDeletes >= 0 && deleteCalls >= goneAfterDeletes);
+        }
 
         @Override
-        public boolean exists(String topic) {
+        public boolean exists(String topic) throws Exception {
             calls.add("exists");
+            if (!listingAnswers.isEmpty()) {
+                char answer = listingAnswers.charAt(Math.min(listingAnswers.length() - 1,
+                        calls.lastIndexOf("exists")));
+                if (answer == 'T') {
+                    return true;
+                }
+                if (answer == 'F') {
+                    return false;
+                }
+                if (answer == 'X') {
+                    throw new InterruptedException("interrupted");
+                }
+                throw new IllegalStateException("listing unavailable");
+            }
+            if (interruptOnUnhostedListing && deleteCalls > 0 && notHostedDeletesLeft > 0) {
+                throw new InterruptedException("interrupted");
+            }
+            if (listingDownWhileUnhosted && deleteCalls > 0 && notHostedDeletesLeft > 0) {
+                throw new IllegalStateException("listing unavailable");
+            }
+            if (!present()) {
+                return false;
+            }
             if (listingMissesLeft > 0) {
                 listingMissesLeft--;
                 return false;
             }
-            return exists && !existsLies;
+            return !existsLies;
         }
 
         @Override
         public void delete(String topic) throws ExecutionException {
             calls.add("delete");
+            deleteCalls++;
             if (deleteFails) {
                 throw new IllegalStateException("deletion rejected");
             }
@@ -90,7 +134,7 @@ class TopicResetTest {
             calls.add("create:" + partitions);
             // what the real operations answer: the topic is still there, or the scripted
             // number of attempts are to fail
-            if (exists || createFailuresLeft > 0 || staleCreatesLeft > 0) {
+            if (present() || createFailuresLeft > 0 || staleCreatesLeft > 0) {
                 createFailuresLeft--;
                 staleCreatesLeft--;
                 throw new PulsarAdminException("Partitioned topic already exists");
@@ -222,10 +266,95 @@ class TopicResetTest {
 
         TopicReset.recreate(admin, TOPIC, PARTITIONS, 3, sleeper);
 
-        assertEquals(Arrays.asList("exists", "delete", "delete", "delete", "create:" + PARTITIONS),
-                admin.calls);
+        assertEquals(Arrays.asList("exists", "delete", "exists", "delete", "exists", "delete",
+                "create:" + PARTITIONS), admin.calls,
+                "each answer of \"nobody hosts it\" is checked against the listing");
         assertEquals(Arrays.asList(1000L, 1000L, 3000L), sleeper.sleeps,
                 "wait between two deletes, then let the successful one settle before the create");
+    }
+
+    @Test
+    void aDeleteAnsweredNotFoundForATopicTheListingNoLongerShowsEndsTheWait() throws Exception {
+        // 2026-12-26, eo-chaos-interleave: the delete ran just past the broker's one-second wait
+        // for it and was answered like a topic nobody hosts - though it did run, and to the end.
+        // The deletes that followed hit a topic that was already gone, and the run never
+        // reached the create.
+        ScriptedAdmin admin = new ScriptedAdmin();
+        admin.exists = true;
+        admin.notHostedDeletesLeft = Integer.MAX_VALUE;
+        admin.goneAfterDeletes = 1;
+        RecordingSleeper sleeper = new RecordingSleeper();
+
+        TopicReset.recreate(admin, TOPIC, PARTITIONS, 3, sleeper);
+
+        assertEquals(Arrays.asList("exists", "delete", "exists", "create:" + PARTITIONS), admin.calls,
+                "a delete that finds the topic gone asks the listing once, then carries on");
+        assertEquals(Arrays.asList(3000L), sleeper.sleeps, "only the settling wait before the create");
+    }
+
+    @Test
+    void aListingThatCannotBeAnsweredKeepsTheDeleteRetrying() throws Exception {
+        ScriptedAdmin admin = new ScriptedAdmin();
+        admin.exists = true;
+        admin.notHostedDeletesLeft = 2;
+        admin.listingDownWhileUnhosted = true;
+        RecordingSleeper sleeper = new RecordingSleeper();
+
+        TopicReset.recreate(admin, TOPIC, PARTITIONS, 3, sleeper);
+
+        assertEquals(Arrays.asList("exists", "delete", "exists", "delete", "exists", "delete",
+                "create:" + PARTITIONS), admin.calls,
+                "an unanswered listing is no proof that the topic is gone");
+        assertEquals(Arrays.asList(1000L, 1000L, 3000L), sleeper.sleeps);
+    }
+
+    @Test
+    void anInterruptedListingEndsTheRunAtOnce() {
+        ScriptedAdmin admin = new ScriptedAdmin();
+        admin.exists = true;
+        admin.notHostedDeletesLeft = 2;
+        admin.interruptOnUnhostedListing = true;
+
+        assertThrows(InterruptedException.class,
+                () -> TopicReset.recreate(admin, TOPIC, PARTITIONS, 3, new RecordingSleeper()));
+    }
+
+    @Test
+    void aListingThatOnceSaidGoneIsNotTrustedOverACreateThatFindsTheTopic() throws Exception {
+        // The listing that followed a failed delete answered "not there" once - and the topic
+        // was there, only not hosted yet. The old run kept deleting and succeeded as soon as
+        // the bundle was owned again; a run that takes that one answer for final spends its
+        // creates on a topic that is still there and gives up.
+        ScriptedAdmin admin = new ScriptedAdmin();
+        admin.exists = true;
+        admin.notHostedDeletesLeft = 3;
+        admin.listingAnswers = "T,F,T,T";
+        RecordingSleeper sleeper = new RecordingSleeper();
+
+        TopicReset.recreate(admin, TOPIC, PARTITIONS, 6, sleeper);
+
+        assertEquals(Arrays.asList("exists", "delete", "exists",
+                "create:" + PARTITIONS, "create:" + PARTITIONS, "create:" + PARTITIONS,
+                "delete", "exists", "delete", "exists", "delete", "create:" + PARTITIONS),
+                admin.calls, "the create that finds the topic takes the delete up again");
+        assertEquals(Arrays.asList(3000L, 1000L, 1000L, 1000L, 3000L), sleeper.sleeps);
+    }
+
+    @Test
+    void aListingThatCannotBeAnsweredAfterTheCreateFindsTheTopicDoesNotAbort() throws Exception {
+        ScriptedAdmin admin = new ScriptedAdmin();
+        admin.exists = true;
+        admin.notHostedDeletesLeft = 2;
+        admin.listingAnswers = "F,u,T,T";
+        RecordingSleeper sleeper = new RecordingSleeper();
+
+        TopicReset.recreate(admin, TOPIC, PARTITIONS, 6, sleeper);
+
+        assertEquals(Arrays.asList("exists",
+                "create:" + PARTITIONS, "create:" + PARTITIONS, "create:" + PARTITIONS,
+                "delete", "exists", "delete", "exists", "delete", "create:" + PARTITIONS),
+                admin.calls, "an unanswered listing is no proof that the topic is gone");
+        assertEquals(Arrays.asList(1000L, 1000L, 1000L, 3000L), sleeper.sleeps);
     }
 
     @Test
@@ -328,8 +457,8 @@ class TopicResetTest {
         TopicReset.recreate(admin, TOPIC, PARTITIONS, 5, sleeper);
 
         assertEquals(Arrays.asList("exists", "create:" + PARTITIONS, "create:" + PARTITIONS,
-                "create:" + PARTITIONS, "delete", "exists", "delete", "delete", "delete",
-                "create:" + PARTITIONS), admin.calls);
+                "create:" + PARTITIONS, "delete", "exists", "delete", "exists", "delete", "exists",
+                "delete", "create:" + PARTITIONS), admin.calls);
         assertEquals(Arrays.asList(1000L, 1000L, 1000L, 1000L, 3000L), sleeper.sleeps,
                 "two creates apart, two deletes apart, then the settling wait");
     }
