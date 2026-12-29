@@ -38,7 +38,7 @@ public final class SetCheck {
         /** committed values that did not arrive (or arrived less often than committed). */
         List<String> missing();
 
-        /** values that arrived more often than they were committed. */
+        /** values that arrived more often than they were committed or left of unknown outcome. */
         List<String> duplicated();
 
         /** values that were never committed at all - among them any resurfaced abort. */
@@ -57,9 +57,11 @@ public final class SetCheck {
     }
 
     /**
-     * Same comparison, with the values whose transaction outcome stayed unknown (a commit
-     * that timed out may have committed or aborted broker-side): seeing them is correct,
-     * not seeing them is correct. They decide nothing - only values with a known outcome do.
+     * Same comparison, with the copies whose transaction outcome stayed unknown (a commit
+     * that timed out may have committed or aborted broker-side): seeing such a copy is
+     * correct, not seeing it is correct. Each of them may arrive once beside the committed
+     * copies of its value: fewer than the committed copies is missing, more than committed
+     * plus unknown is duplicated.
      */
     public static Outcome compare(Map<String, Map<Integer, Long>> committed,
                                   Map<String, Map<Integer, Long>> received,
@@ -74,14 +76,17 @@ public final class SetCheck {
         for (Map.Entry<String, Map<Integer, Long>> entry : committedSorted.entrySet()) {
             String topic = entry.getKey();
             Map<Integer, Long> got = receivedSorted.getOrDefault(topic, java.util.Collections.emptyMap());
+            Map<Integer, Long> unknownValues = unknownSorted.getOrDefault(topic, java.util.Collections.emptyMap());
             for (Map.Entry<Integer, Long> value : entry.getValue().entrySet()) {
                 long expected = value.getValue();
                 long actual = got.getOrDefault(value.getKey(), 0L);
+                // each copy of unknown outcome may arrive once beside the committed copies
+                long tolerated = unknownValues.getOrDefault(value.getKey(), 0L);
                 if (actual < expected) {
                     missing.add(actual == 0
                             ? topic + "/" + value.getKey()
                             : topic + "/" + value.getKey() + " (" + actual + " of " + expected + ")");
-                } else if (actual > expected) {
+                } else if (actual > expected + tolerated) {
                     duplicated.add(topic + "/" + value.getKey() + " x" + actual);
                 }
             }

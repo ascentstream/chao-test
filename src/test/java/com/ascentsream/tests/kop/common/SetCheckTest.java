@@ -118,6 +118,38 @@ class SetCheckTest {
     }
 
     @Test
+    void aValueCommittedAndAlsoLeftUnknownToleratesBothCopies() {
+        // 2026-12-28, streams: a record whose commit timed out is skipped, and a rebalance
+        // may deliver it again; processed again it commits. If the first attempt committed
+        // too, the output holds two copies - one known, one of unknown outcome, which
+        // decides nothing
+        SetCheck.Outcome both = SetCheck.compare(
+                counts("a", 1, 1L), counts("a", 1, 1L, "a", 1, 1L), counts("a", 1, 1L));
+        SetCheck.Outcome one = SetCheck.compare(
+                counts("a", 1, 1L), counts("a", 1, 1L), counts("a", 1, 1L));
+
+        assertTrue(both.ok(), "one copy committed, the outcome of the other stayed unknown");
+        assertTrue(one.ok());
+    }
+
+    @Test
+    void aCommittedCopyThatDidNotArriveIsMissingThoughACopyOfTheValueIsUnknown() {
+        SetCheck.Outcome none = SetCheck.compare(
+                counts("a", 1, 1L), counts(), counts("a", 1, 1L));
+
+        assertEquals(java.util.List.of("a/1"), none.missing(),
+                "the unknown copy may be there or not - the committed one must be");
+    }
+
+    @Test
+    void aCopyBeyondTheUnknownOneIsStillADuplicate() {
+        SetCheck.Outcome outcome = SetCheck.compare(
+                counts("a", 1, 1L), counts("a", 1, 1L, "a", 1, 1L, "a", 1, 1L), counts("a", 1, 1L));
+
+        assertEquals(java.util.List.of("a/1 x3"), outcome.duplicated());
+    }
+
+    @Test
     void topicsAreIndependent() {
         SetCheck.Outcome outcome = SetCheck.compare(
                 counts("a", 1, 1L), counts("b", 1, 1L));
