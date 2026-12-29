@@ -242,6 +242,21 @@ def test_the_streams_and_interleave_runs_are_known_harnesses() -> None:
 
 
 @pytest.mark.unit
+def test_a_wedged_streams_processor_is_flagged() -> None:
+    # the streams harness says "processor wedge"; the pattern knew only "producer wedge",
+    # so a wedged streams run was recorded as not wedged
+    wedged = STREAMS_LOG.replace(
+        "chao test result : true.", "chao test result : false."
+    ) + (
+        "[2026-12-22 07:10:05,000][main][ERROR]- processor wedge: accounted 275/1000 messages\n"
+    )
+    streams = extract_metrics.parse_iteration(wedged)
+
+    assert streams["wedge"] is True
+    assert (streams["accounted"], streams["agreed"]) == (275, 1000)
+
+
+@pytest.mark.unit
 def test_a_replay_run_counts_committed_and_replayed_messages() -> None:
     replay = extract_metrics.parse_iteration(REPLAY_LOG)
     assert (replay["harness"], replay["verdict"]) == ("replay", False)

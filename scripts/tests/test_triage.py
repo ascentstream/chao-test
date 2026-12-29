@@ -570,6 +570,26 @@ class TestTriage:
         assert report.assessment == "kop-suspect"
 
     @pytest.mark.integration
+    def test_a_wedged_streams_processor_is_a_kop_suspect(self, tmp_path) -> None:
+        # the streams harness says "processor wedge"; triage knew only "producer wedge"
+        root = tmp_path / "artifacts"
+        write(
+            root / "chao-test/iterations/iter-1.log",
+            [
+                "[2026-12-28 07:10:05,000][main][ERROR]- processor wedge: accounted 275/1000 messages",
+                "[2026-12-28 07:10:06,000][main][INFO]- streams test end",
+                "[2026-12-28 07:10:07,000][main][INFO]- chao test result : false.",
+            ],
+        )
+
+        report = triage.triage(root)
+
+        [finding] = report.findings
+        assert finding.name == "kop-producer-wedge"
+        assert "275 of 1000" in finding.detail
+        assert "processor wedge: accounted 275/1000" in finding.evidence[0]
+
+    @pytest.mark.integration
     def test_a_wedge_the_client_log_explains_stays_a_client_finding(
         self, tmp_path
     ) -> None:

@@ -87,7 +87,8 @@ SENT_LINE = r"sent msg : suc (\d+), failed (\d+), total (\d+)\."
 STALL_LINE = (
     r"recovery-report: max send-progress stall (\d+) ms, budget (\d+) ms : (true|false)"
 )
-WEDGE_LINE = r"producer wedge: accounted (\d+)/(\d+) messages"
+# the streams harness calls its producer the processor
+WEDGE_LINE = r"(?:producer|processor) wedge: accounted (\d+)/(\d+) messages"
 # the account is short and the producer was still progressing: cut off by the budget
 INCOMPLETE_LINE = r"producer incomplete: accounted (\d+)/(\d+) messages"
 BUDGET_LINE = r"Waiting for (\d+) s exceed (\d+) s, will exit!"

@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import gzip
 import os
+import re
 import sys
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
@@ -51,6 +52,8 @@ from signatures import (
 
 NOT_RED = "not-red"
 UNKNOWN = "unknown"
+# the streams harness calls its producer the processor
+WEDGE_ACCOUNT = re.compile(r"(?:producer|processor) wedge: accounted")
 
 ASSESSMENT_TEXT = {
     NOT_RED: "no red iteration in this evidence",
@@ -217,8 +220,7 @@ def producer_wedge(
     wedge_evidence = tuple(
         f"{name}:{number}: {text}"
         for name, number, text in lines
-        if "producer wedge: accounted" in text
-        or ("exceed" in text and "will exit" in text)
+        if WEDGE_ACCOUNT.search(text) or ("exceed" in text and "will exit" in text)
     )
     described = "; ".join(
         (
