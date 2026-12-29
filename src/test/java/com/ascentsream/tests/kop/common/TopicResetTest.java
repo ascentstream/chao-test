@@ -14,6 +14,8 @@
 package com.ascentsream.tests.kop.common;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -23,6 +25,7 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.concurrent.ExecutionException;
+import java.util.stream.Collectors;
 import org.apache.kafka.common.errors.UnknownTopicOrPartitionException;
 import org.apache.pulsar.client.admin.PulsarAdminException;
 import org.junit.jupiter.api.Test;
@@ -69,6 +72,22 @@ class TopicResetTest {
         /** From this many attempted deletes on, the topic is gone for good. */
         int goneAfterDeletes = -1;
         /**
+         * The partitions go with the first delete, but the topic's own metadata stays behind
+         * until a delete goes through: the listing shows nothing from then on, and every
+         * create is answered "already exists".
+         */
+        boolean metadataLeftBehind;
+        /** Set once the partitions are gone and only the metadata is left. */
+        private boolean onlyMetadataLeft;
+        /**
+         * What the failing creates are answered with, in order; the last answer repeats. An
+         * empty one stands for an exception without a message. Empty array: the cluster's state.
+         */
+        String[] createAnswers = {};
+        int createCalls;
+        /** The exception the last failing create threw. */
+        Exception lastCreateFailure;
+        /**
          * Scripted listing answers, one letter per listing in order: T there, F not there,
          * u unavailable, X an interruption of the thread asking. Empty: the cluster's real state.
          */
@@ -77,7 +96,8 @@ class TopicResetTest {
 
         /** Whether the cluster really has the topic. */
         private boolean present() {
-            return exists && !(goneAfterDeletes >= 0 && deleteCalls >= goneAfterDeletes);
+            return exists && !onlyMetadataLeft
+                    && !(goneAfterDeletes >= 0 && deleteCalls >= goneAfterDeletes);
         }
 
         @Override
@@ -122,22 +142,33 @@ class TopicResetTest {
             }
             if (notHostedDeletesLeft > 0) {
                 notHostedDeletesLeft--;
+                onlyMetadataLeft = metadataLeftBehind;
                 // what the Kafka admin throws while no broker hosts the topic's partitions
                 throw new ExecutionException(new UnknownTopicOrPartitionException(
                         "This server does not host this topic-partition"));
             }
             exists = false;
+            onlyMetadataLeft = false;
         }
 
         @Override
-        public void create(String topic, int partitions) throws PulsarAdminException {
+        public void create(String topic, int partitions) throws Exception {
             calls.add("create:" + partitions);
+            // scripted answers win: the i-th failing create is answered with the i-th of them,
+            // the last one repeating; an empty one is an exception without a message
+            if (createAnswers.length > 0) {
+                String answer = createAnswers[Math.min(createCalls++, createAnswers.length - 1)];
+                if (answer.isEmpty()) {
+                    throw lastCreateFailure = new IllegalStateException();
+                }
+                throw lastCreateFailure = new PulsarAdminException(answer);
+            }
             // what the real operations answer: the topic is still there, or the scripted
             // number of attempts are to fail
-            if (present() || createFailuresLeft > 0 || staleCreatesLeft > 0) {
+            if (present() || onlyMetadataLeft || createFailuresLeft > 0 || staleCreatesLeft > 0) {
                 createFailuresLeft--;
                 staleCreatesLeft--;
-                throw new PulsarAdminException("Partitioned topic already exists");
+                throw lastCreateFailure = new PulsarAdminException("Partitioned topic already exists");
             }
         }
     }
@@ -195,10 +226,12 @@ class TopicResetTest {
         admin.createFailuresLeft = 100;
         RecordingSleeper sleeper = new RecordingSleeper();
 
-        IOException e = assertThrows(IOException.class,
+        IOException e = assertThrows(TopicReset.ResetFailed.class,
                 () -> TopicReset.recreate(admin, TOPIC, PARTITIONS, 3, sleeper));
 
         assertTrue(e.getMessage().contains(TOPIC) && e.getMessage().contains("3"), e.getMessage());
+        assertFalse(e.getMessage().contains("since the creates kept finding it"),
+                "no delete was asked for since: " + e.getMessage());
         assertEquals(3, admin.calls.stream().filter(c -> c.startsWith("create")).count());
         assertEquals(Arrays.asList(3000L, 1000L, 1000L), sleeper.sleeps,
                 "the post-delete wait, then one between attempts, none after the last");
@@ -212,7 +245,7 @@ class TopicResetTest {
         admin.createFailuresLeft = 100;
         RecordingSleeper sleeper = new RecordingSleeper();
 
-        assertThrows(IOException.class, () -> TopicReset.recreate(admin, TOPIC, PARTITIONS, 3, sleeper));
+        assertThrows(TopicReset.ResetFailed.class, () -> TopicReset.recreate(admin, TOPIC, PARTITIONS, 3, sleeper));
 
         assertEquals(Arrays.asList("exists", "create:" + PARTITIONS, "create:" + PARTITIONS,
                 "create:" + PARTITIONS, "delete"), admin.calls,
@@ -224,21 +257,25 @@ class TopicResetTest {
     @Test
     void aTopicThatSurvivesItsDeletionIsNotReused() {
         // the listing did not show it, the create did, the delete went through - and the
-        // create still finds it: one delete is all this run owes it
+        // create still finds it: that is a broker answering from stale metadata, which the
+        // next create outlasts. One delete went through, and that is all this run owes it.
         ScriptedAdmin admin = new ScriptedAdmin();
         admin.exists = true;
         admin.existsLies = true;
         admin.createFailuresLeft = 100;     // the create keeps finding the topic
         RecordingSleeper sleeper = new RecordingSleeper();
 
-        IOException e = assertThrows(IOException.class,
-                () -> TopicReset.recreate(admin, TOPIC, PARTITIONS, 4, sleeper));
+        IOException e = assertThrows(TopicReset.ResetFailed.class,
+                () -> TopicReset.recreate(admin, TOPIC, PARTITIONS, 7, sleeper));
 
-        assertTrue(e.getMessage().contains(TOPIC) && e.getMessage().contains("4"), e.getMessage());
+        assertTrue(e.getMessage().contains(TOPIC) && e.getMessage().contains("7"), e.getMessage());
+        assertTrue(e.getMessage().endsWith("its deletion was asked for once and went through once"),
+                e.getMessage());
         assertEquals(Arrays.asList("exists", "create:" + PARTITIONS, "create:" + PARTITIONS,
-                "create:" + PARTITIONS, "delete", "create:" + PARTITIONS), admin.calls,
+                "create:" + PARTITIONS, "delete", "create:" + PARTITIONS, "create:" + PARTITIONS,
+                "create:" + PARTITIONS, "create:" + PARTITIONS), admin.calls,
                 "deleted exactly once, after the creates kept finding the topic");
-        assertEquals(Arrays.asList(1000L, 1000L, 3000L), sleeper.sleeps);
+        assertEquals(Arrays.asList(1000L, 1000L, 3000L, 1000L, 1000L, 1000L), sleeper.sleeps);
     }
 
     @Test
@@ -247,7 +284,7 @@ class TopicResetTest {
         admin.exists = true;
         admin.deleteFails = true;
 
-        assertThrows(IOException.class,
+        assertThrows(TopicReset.ResetFailed.class,
                 () -> TopicReset.recreate(admin, TOPIC, PARTITIONS, 3, new RecordingSleeper()));
 
         assertEquals(Arrays.asList("exists", "delete"), admin.calls,
@@ -364,7 +401,7 @@ class TopicResetTest {
         admin.notHostedDeletesLeft = Integer.MAX_VALUE;
         RecordingSleeper sleeper = new RecordingSleeper();
 
-        IOException e = assertThrows(IOException.class,
+        IOException e = assertThrows(TopicReset.ResetFailed.class,
                 () -> TopicReset.recreate(admin, TOPIC, PARTITIONS, 3, sleeper));
 
         assertTrue(e.getMessage().contains(TOPIC), e.getMessage());
@@ -423,25 +460,129 @@ class TopicResetTest {
     }
 
     @Test
-    void aTopicTheClusterNoLongerHasIsNotWaitedFor() {
-        // the stale answer never clears within the budget: the delete is tried once, the
-        // listing confirms the topic is gone, and the run fails on the create, not the delete
+    void aTopicNoBrokerHostsIsNotWaitedForBeforeTheCreate() {
+        // 2026-12-26: a delete ran past the broker's one-second wait, and every delete that
+        // followed was answered like a topic nobody hosts. The old run kept deleting - 28
+        // times - and never reached the create. Now the delete is asked for once per three
+        // failed creates, and the run fails on the create, not the delete.
         ScriptedAdmin admin = new ScriptedAdmin();
         admin.createFailuresLeft = 100;
         admin.notHostedDeletesLeft = Integer.MAX_VALUE;
         RecordingSleeper sleeper = new RecordingSleeper();
 
-        IOException e = assertThrows(IOException.class,
+        IOException e = assertThrows(TopicReset.ResetFailed.class,
                 () -> TopicReset.recreate(admin, TOPIC, PARTITIONS, 5, sleeper));
 
         assertTrue(e.getMessage().contains("failed to create topic"), e.getMessage());
-        assertTrue(e.getMessage().contains("still answers that it exists"),
-                "the abort must say what answered the creates - a stale broker, not a topic: " + e.getMessage());
+        assertFalse(e.getMessage().contains("no longer has the topic"),
+                "the listing shows a topic's partitions only: an empty listing is no proof that the "
+                + "topic is gone - " + e.getMessage());
         assertEquals(1, admin.calls.stream().filter("delete"::equals).count(),
-                "one try is enough to learn that nobody has the topic");
+                "one delete per three failed creates");
         assertEquals(5, admin.calls.stream().filter(c -> c.startsWith("create")).count());
         assertEquals(Collections.nCopies(3, 1000L), sleeper.sleeps,
                 "only the waits between creates: no delete retries, nothing to settle");
+    }
+
+    @Test
+    void aTopicTheListingNoLongerShowsIsAskedForDeletionAsLongAsTheCreateFindsIt() {
+        // 2026-12-29, eo-chaos-interleave iteration 3: the delete removed the ten partitions
+        // and then ran past the broker's one-second wait, before it reached the topic's own
+        // metadata. The listing - it shows a topic's partitions only - was empty from then on,
+        // while every create was answered "This topic already exists". The run asked for the
+        // deletion once more, read the empty listing as "gone", and spent its remaining 27
+        // creates on a topic that was still there.
+        ScriptedAdmin admin = new ScriptedAdmin();
+        admin.exists = true;
+        admin.metadataLeftBehind = true;
+        admin.notHostedDeletesLeft = Integer.MAX_VALUE;
+        RecordingSleeper sleeper = new RecordingSleeper();
+
+        assertThrows(TopicReset.ResetFailed.class, () -> TopicReset.recreate(admin, TOPIC, PARTITIONS, 9, sleeper));
+
+        assertEquals(Arrays.asList("exists", "delete", "exists",
+                "create", "create", "create", "delete", "exists",
+                "create", "create", "create", "delete", "exists",
+                "create", "create", "create", "delete", "exists"), creates(admin.calls),
+                "every three creates that find the topic ask for its deletion again");
+        assertEquals(Arrays.asList(3000L, 1000L, 1000L, 1000L, 1000L, 1000L, 1000L), sleeper.sleeps,
+                "the settling wait of the first delete, then one after every create but the one "
+                + "that asked for the next delete");
+    }
+
+    @Test
+    void aDeleteThatAtLastReachesTheLeftoverMetadataSavesTheRun() throws Exception {
+        // the same topic, but one of the deletes asked for since gets through to the metadata:
+        // the create that follows it lands
+        ScriptedAdmin admin = new ScriptedAdmin();
+        admin.exists = true;
+        admin.metadataLeftBehind = true;
+        admin.notHostedDeletesLeft = 4;
+        RecordingSleeper sleeper = new RecordingSleeper();
+
+        TopicReset.recreate(admin, TOPIC, PARTITIONS, 13, sleeper);
+
+        assertEquals(Arrays.asList("exists", "delete", "exists",
+                "create", "create", "create", "delete", "exists",
+                "create", "create", "create", "delete", "exists",
+                "create", "create", "create", "delete", "exists",
+                "create", "create", "create", "delete", "create"), creates(admin.calls),
+                "the topic is deleted by every third failed create until a delete goes through");
+        assertEquals(Arrays.asList(3000L, 1000L, 1000L, 1000L, 1000L, 1000L, 1000L, 1000L, 1000L, 3000L),
+                sleeper.sleeps, "only the delete that went through is waited out");
+    }
+
+    @Test
+    void theAbortSaysWhatTheCreatesWereAnsweredAndCarriesTheLastFailure() {
+        // 2026-12-29, eo-chaos-interleave iteration 3: 29 creates were answered "This topic
+        // already exists", and the thirtieth hit a broker that was being killed: "HTTP 502
+        // Bad Gateway". The abort said only that the cluster no longer has the topic but a
+        // broker still answers that it exists - neither answer, and no cause.
+        ScriptedAdmin admin = new ScriptedAdmin();
+        admin.createAnswers = new String[] {"This topic already exists", "This topic already exists",
+                "HTTP 502 Bad Gateway"};
+        admin.notHostedDeletesLeft = 1;
+
+        IOException e = assertThrows(TopicReset.ResetFailed.class,
+                () -> TopicReset.recreate(admin, TOPIC, PARTITIONS, 3, new RecordingSleeper()));
+
+        assertSame(admin.lastCreateFailure, e.getCause(), "the failure that ended the run is its cause");
+        assertTrue(e.getMessage().endsWith(": the creates were answered 2 x \"This topic already exists\", "
+                + "1 x \"HTTP 502 Bad Gateway\"; since the creates kept finding it, its deletion was asked "
+                + "for once and went through 0 times"), e.getMessage());
+    }
+
+    @Test
+    void theAbortSaysHowOftenTheDeletionWasAskedForAndThatNoneWentThrough() {
+        // every delete runs past the broker's wait and is answered like a topic nobody hosts:
+        // the abort must not call that "deleted"
+        ScriptedAdmin admin = new ScriptedAdmin();
+        admin.exists = true;
+        admin.metadataLeftBehind = true;
+        admin.notHostedDeletesLeft = Integer.MAX_VALUE;
+
+        IOException e = assertThrows(TopicReset.ResetFailed.class,
+                () -> TopicReset.recreate(admin, TOPIC, PARTITIONS, 9, new RecordingSleeper()));
+
+        assertTrue(e.getMessage().endsWith("; since the creates kept finding it, its deletion was asked "
+                + "for 3 times and went through 0 times"), e.getMessage());
+    }
+
+    @Test
+    void anAnswerWithoutWordsIsNamedByItsClass() {
+        ScriptedAdmin admin = new ScriptedAdmin();
+        admin.createAnswers = new String[] {""};
+
+        IOException e = assertThrows(TopicReset.ResetFailed.class,
+                () -> TopicReset.recreate(admin, TOPIC, PARTITIONS, 3, new RecordingSleeper()));
+
+        assertTrue(e.getMessage().contains("3 x \"java.lang.IllegalStateException\""), e.getMessage());
+    }
+
+    /** The recorded calls, with the create's argument left out. */
+    private static List<String> creates(List<String> calls) {
+        return calls.stream().map(call -> call.startsWith("create:") ? "create" : call)
+                .collect(Collectors.toList());
     }
 
     @Test
@@ -471,7 +612,7 @@ class TopicResetTest {
         admin.deleteFails = true;
         RecordingSleeper sleeper = new RecordingSleeper();
 
-        IOException e = assertThrows(IOException.class,
+        IOException e = assertThrows(TopicReset.ResetFailed.class,
                 () -> TopicReset.recreate(admin, TOPIC, PARTITIONS, 3, sleeper));
 
         assertTrue(e.getMessage().contains(TOPIC), e.getMessage());

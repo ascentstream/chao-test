@@ -60,6 +60,25 @@ class HarnessMainWiringTest {
                 "harness mains that leave their JVM alive when the harness throws: " + leftAlive);
     }
 
+    @Test
+    void aMainThatCatchesByItselfReportsTheDeathLikeHarnessMainDoes() throws IOException {
+        // The main that catches by itself logged every death as an unexpected one, so a topic
+        // reset that failed in it was named nowhere while the other harnesses named it.
+        List<String> ownWay = new ArrayList<>();
+        try (Stream<Path> files = Files.list(SOURCES)) {
+            for (Path file : files.filter(path -> path.toString().endsWith(".java"))
+                    .collect(Collectors.toList())) {
+                String source = Files.readString(file);
+                if (source.contains("public static void main(") && !runsThroughHarnessMain(source)
+                        && !source.contains("HarnessMain.reportDeath(")) {
+                    ownWay.add(file.getFileName().toString());
+                }
+            }
+        }
+
+        assertTrue(ownWay.isEmpty(), "harness mains that report a death their own way: " + ownWay);
+    }
+
     private static boolean runsThroughHarnessMain(String source) {
         return source.contains("HarnessMain.run(");
     }

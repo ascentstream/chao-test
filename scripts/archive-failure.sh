@@ -82,8 +82,9 @@ if [ ! -s "$DIR/triage.md" ] && [ -f "$SCRIPTS_DIR/triage.py" ]; then
 fi
 
 # --- summary skeleton ---
-# the streams harness calls its producer the processor
-VERDICT=$(grep -E "chao test result|sent msg : suc|Waiting for .* exceed|producer (wedge|incomplete)|processor wedge" "$DIR/ci-job.log" 2>/dev/null | tail -5 || true)
+# the streams harness calls its producer the processor; a harness that died resetting its
+# topic says so, where any other death is logged as an unexpected error
+VERDICT=$(grep -E "chao test result|sent msg : suc|Waiting for .* exceed|producer (wedge|incomplete)|processor wedge|topic reset failed" "$DIR/ci-job.log" 2>/dev/null | tail -5 || true)
 BUILD_INFO=$(cat "$DIR/build-info.txt" 2>/dev/null || echo "(none: this bundle is from before the build info existed)")
 TRIAGE=$(sed '1d' "$DIR/triage.md" 2>/dev/null || echo "(none)")
 

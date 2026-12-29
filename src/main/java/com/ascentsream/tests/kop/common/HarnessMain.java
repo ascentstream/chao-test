@@ -58,11 +58,24 @@ public final class HarnessMain {
     }
 
     /**
-     * Reports a dead harness the way ExactlyOnceMessaging does: the scripts read the verdict
-     * from the log, so a harness that died before logging one still has to leave it a false.
+     * Reports a dead harness under its own name. A topic that could not be reset is a known way
+     * to end before the test: it is named, with what the admin requests were answered. Anything
+     * else is an unexpected error.
+     */
+    public static void reportDeath(Logger log, Throwable t) {
+        if (t instanceof TopicReset.ResetFailed) {
+            log.error("topic reset failed: {}", t.getMessage(), t);
+        } else {
+            log.error("test aborted by unexpected error", t);
+        }
+    }
+
+    /**
+     * Reports a dead harness and leaves it a false: the scripts read the verdict from the log,
+     * so a harness that died before logging one still has to leave it one.
      */
     private static int died(Logger log, Throwable t) {
-        log.error("test aborted by unexpected error", t);
+        reportDeath(log, t);
         log.info("chao test result : false.");
         return 1;
     }

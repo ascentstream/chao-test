@@ -193,6 +193,28 @@ def test_the_summary_keeps_the_streams_line_that_says_why_the_account_is_short(
     assert "processor wedge: accounted 994/1000 messages" in summary
 
 
+def test_the_summary_keeps_the_line_that_names_a_failed_topic_reset(
+    archiver: Archiver,
+) -> None:
+    # 2026-12-29: a run whose topic could not be reset ended as "test aborted by
+    # unexpected error". Its summary showed a false and nothing of the reset; the line
+    # now names the reset and says what the creates were answered.
+    job_log = (
+        "2026-12-28T16:15:49,879Z [2026-12-28 16:15:49,877][main][ERROR]"
+        "[com.ascentsream.tests.kop.InterleavedProducersMessaging:65]- topic reset failed: "
+        "failed to create topic interleave after 30 attempts, abort test: the creates "
+        "were answered 29 x \"This topic already exists\", 1 x \"HTTP 502 Bad Gateway\"\n"
+        "2026-12-28T16:15:49,890Z [2026-12-28 16:15:49,885][main][INFO]- chao test result : false.\n"
+        "2026-12-28T16:15:53,023Z test_name: eo-chaos-interleave\n"
+    )
+
+    result = archiver.run("bigloop-c3", job_log=job_log, bundle=None)
+
+    assert result.returncode == 0, result.stderr
+    summary = (archiver.archived_dirs()[0] / "summary.md").read_text(encoding="utf-8")
+    assert "topic reset failed: failed to create topic interleave after 30 attempts" in summary
+
+
 def test_the_triage_is_run_from_the_archivers_own_directory(archiver: Archiver) -> None:
     result = archiver.run("bigloop-c1", bundle={"artifacts/build-info.txt": BUILD_INFO})
 

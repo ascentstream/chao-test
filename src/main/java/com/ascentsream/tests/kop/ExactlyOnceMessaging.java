@@ -17,6 +17,7 @@ import static com.ascentsream.tests.kop.common.Constants.DATA_ROOT_PATH;
 import com.ascentsream.tests.kop.common.CompactionFodder;
 import com.ascentsream.tests.kop.common.ConsumerGroupsCli;
 import com.ascentsream.tests.kop.common.DataUtil;
+import com.ascentsream.tests.kop.common.HarnessMain;
 import com.ascentsream.tests.kop.common.KafkaClientUtils;
 import com.ascentsream.tests.kop.common.TopicReset;
 import com.ascentsream.tests.kop.common.PulsarClientUtils;
@@ -59,7 +60,7 @@ public class ExactlyOnceMessaging {
         try {
             checkSuc = run();
         } catch (Exception e) {
-            log.error("test aborted by unexpected error", e);
+            HarnessMain.reportDeath(log, e);
         }
         // CI greps this line: it must be printed even when setup or the analysis failed
         log.info("chao test result : {}.", checkSuc);

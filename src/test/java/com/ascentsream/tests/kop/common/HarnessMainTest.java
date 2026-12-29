@@ -20,7 +20,9 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import java.io.BufferedReader;
 import java.io.IOException;
 import java.io.InputStreamReader;
+import java.lang.reflect.Proxy;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
@@ -142,6 +144,47 @@ class HarnessMainTest {
         String text = String.join("\n", output);
         assertTrue(text.contains("test aborted by unexpected error"), text);
         assertTrue(text.contains("chao test result : false."), text);
+    }
+
+    @Test
+    void aFailedTopicResetIsNamedInTheVerdict() {
+        // 2026-12-29, eo-chaos-interleave iteration 3: a topic whose metadata no delete reached
+        // ended the run as "test aborted by unexpected error". The one line the scripts and the
+        // archive read said nothing of the reset, and the failure that ended the run was left
+        // in the log as the last of thirty warnings.
+        RecordingExiter exiter = new RecordingExiter();
+        List<String> lines = new ArrayList<>();
+
+        HarnessMain.run(logging(lines), () -> {
+            throw new TopicReset.ResetFailed("failed to create topic interleave after 30 attempts, abort test",
+                    new IllegalStateException("HTTP 502 Bad Gateway"));
+        }, exiter);
+
+        assertEquals(Collections.singletonList(1), exiter.statuses);
+        assertEquals(Arrays.asList(
+                "error topic reset failed: failed to create topic interleave after 30 attempts, abort test"
+                        + " +throwable",
+                "info chao test result : false."), lines,
+                "the reset is named with the failure that ended it, and the verdict line the scripts read "
+                + "is still there");
+    }
+
+    /**
+     * A logger that keeps a "level message" line instead of writing it; a throwable handed over is
+     * noted, not printed.
+     */
+    private static Logger logging(List<String> lines) {
+        return (Logger) Proxy.newProxyInstance(Logger.class.getClassLoader(), new Class<?>[] {Logger.class},
+                (proxy, method, args) -> {
+                    if (method.getName().equals("error") || method.getName().equals("info")) {
+                        String line = method.getName() + " " + args[0];
+                        Object[] words = Arrays.stream(args, 1, args.length)
+                                .filter(arg -> !(arg instanceof Throwable)).toArray();
+                        lines.add((words.length > 0 ? line.replace("{}", String.valueOf(words[0])) : line)
+                                + (args[args.length - 1] instanceof Throwable ? " +throwable" : ""));
+                    }
+                    return null;
+                });
     }
 
     /** A harness whose main dies while a non-daemon thread is still running. */
