@@ -14,7 +14,8 @@ scripts/run-iterations.sh records next to it):
   expired_events/records batches the Kafka client expired at delivery.timeout.ms
   commit_skips           commits whose outcome stayed unknown; the harness skips instead of resending
   aborts_est             send_failures + commit_failures: the harness aborts the transaction after each
-  producer_recreates     the producer was rebuilt (fenced, or an abort that never completed)
+  producer_recreates     the producer was rebuilt (fenced, an abort that never completed, or a
+                         failed send whose abort went through)
   stalls_resumed /       send stalls that ended by themselves, and the longest of them
   max_resumed_stall_ms
   max_stall_ms /         the harness's own recovery report

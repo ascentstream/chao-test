@@ -1,7 +1,7 @@
 package com.ascentsream.tests.kop.task;
 
-import static com.ascentsream.tests.kop.common.KafkaClientUtils.getKafkaProducer;
 import com.ascentsream.tests.kop.common.DataUtil;
+import com.ascentsream.tests.kop.common.KafkaClientUtils;
 import java.io.IOException;
 import java.time.Duration;
 import java.util.ArrayList;
@@ -26,7 +26,16 @@ import org.slf4j.LoggerFactory;
 @Data
 public class ProducerTransactionTask {
     private static final Logger log = LoggerFactory.getLogger(ProducerTransactionTask.class);
-    private KafkaProducer<String, Integer> producer;
+
+    /** Makes a transactional producer; a test's makes one that needs no broker. */
+    @FunctionalInterface
+    interface ProducerFactory {
+        KafkaProducer<String, Integer> make(String bootstrapServers, String transactionalId);
+    }
+
+    private final ProducerFactory producerFactory;
+    // written by the sending thread, read by the monitor once it stops waiting for it
+    private volatile KafkaProducer<String, Integer> producer;
     private String bootstrapServers;
     private String transactionalId;
     private final Map<String, List<String>> producerMessages;
@@ -50,12 +59,23 @@ public class ProducerTransactionTask {
                                    String producerOffsetFile,
                                    AtomicInteger sendCount,
                                    BlockingQueue<String> sendQueue) throws IOException {
+        this(bootstrapServers, transactionalId, topics, producerMessages, producerOffsetFile, sendCount, sendQueue,
+                KafkaClientUtils::getKafkaProducer);
+    }
+
+    ProducerTransactionTask(String bootstrapServers, String transactionalId, String[] topics,
+                            Map<String, List<String>> producerMessages,
+                            String producerOffsetFile,
+                            AtomicInteger sendCount,
+                            BlockingQueue<String> sendQueue,
+                            ProducerFactory producerFactory) {
         this.producerMessages = producerMessages;
         this.producerOffsetFile = producerOffsetFile;
         this.sendCount = sendCount;
         this.sendQueue = sendQueue;
         this.topics = topics;
-        this.producer = getKafkaProducer(bootstrapServers, transactionalId);
+        this.producerFactory = producerFactory;
+        this.producer = producerFactory.make(bootstrapServers, transactionalId);
         this.bootstrapServers = bootstrapServers;
         this.transactionalId = transactionalId;
     }
@@ -77,7 +97,7 @@ public class ProducerTransactionTask {
                 } catch (Exception closeEx) {
                     log.warn("close producer after failed initTransactions error", closeEx);
                 }
-                producer = getKafkaProducer(bootstrapServers, transactionalId);
+                producer = producerFactory.make(bootstrapServers, transactionalId);
             }
         }
         if (initFailure != null) {
@@ -160,7 +180,7 @@ public class ProducerTransactionTask {
             } catch (Exception e) {
                 log.error("send batch {} error", i, e);
                 if (!isDone) {
-                    abortOrRecreate();
+                    abortOrRecreate(true);
                     retry = true;
                 } else {
                     skip = true;
@@ -187,7 +207,7 @@ public class ProducerTransactionTask {
                 } catch (Exception e) {
                     log.error("commit batch {} error", i, e);
                     if (!isDone) {
-                        abortOrRecreate();
+                        abortOrRecreate(false);
                         retry = true;
                     } else {
                         skip = true;
@@ -307,7 +327,7 @@ public class ProducerTransactionTask {
                 log.warn("close old producer error", ex);
             }
             try {
-                producer = getKafkaProducer(bootstrapServers, transactionalId);
+                producer = producerFactory.make(bootstrapServers, transactionalId);
                 producer.initTransactions();
                 log.info("recreate producer with transactional id {} success", transactionalId);
                 return;
@@ -324,13 +344,35 @@ public class ProducerTransactionTask {
         log.warn("give up recreating producer, isDone is set");
     }
 
-    private void abortOrRecreate() {
+    /**
+     * Ends the transaction of a batch that failed, and leaves a producer the batch can be
+     * retried on.
+     *
+     * <p>After a send failed the producer is replaced even when the abort went through.
+     * The client bumps its own epoch on an abort only when it has taken note of the failed
+     * batch first. The failed record's future is completed before that, so an abort called
+     * at once can begin from the open transaction: the epoch then stays, and the failed
+     * batch's sequence numbers are handed on to the next batch for that partition. A record
+     * sent that way carries the sequence of one already in the log - the failed one was
+     * appended, only its answer was lost. The broker answers with that one's offset and
+     * writes nothing, and the transaction commits without the record. A new producer is a
+     * new epoch, and with it a new sequence space.
+     *
+     * <p>After a commit failed there is no such record: the batch was acknowledged, and its
+     * sequence numbers are consumed.
+     */
+    void abortOrRecreate(boolean sendFailed) {
         try {
             int retry = 0;
             while (!isDone && retry < ABORT_RETRY_MAX) {
                 try {
                     retry++;
                     producer.abortTransaction();
+                    if (sendFailed) {
+                        log.warn("a send failed and its transaction was aborted: replacing the producer "
+                                + "so that the retried record gets a new epoch");
+                        creatProducer();
+                    }
                     return;
                 } catch (TimeoutException ex) {
                     log.warn("abortTransaction timeOut, retry {}/{}", retry, ABORT_RETRY_MAX, ex);
