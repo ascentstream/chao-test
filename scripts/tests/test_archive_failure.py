@@ -173,6 +173,26 @@ def test_the_summary_keeps_the_line_that_says_why_the_account_is_short(
     assert "producer incomplete: accounted 1524/2000 messages" in summary
 
 
+def test_the_summary_keeps_the_streams_line_that_says_why_the_account_is_short(
+    archiver: Archiver,
+) -> None:
+    # the streams harness calls its producer the processor; the archiver knew only the
+    # other two wordings, so the account of a wedged streams run never reached its summary
+    job_log = (
+        "2026-12-28T11:43:46,001Z [2026-12-28 11:43:45,982][main][ERROR]"
+        "[com.ascentsream.tests.kop.ConsumeProcessProduceMessaging:360]- processor wedge: "
+        "accounted 994/1000 messages\n"
+        "2026-12-28T11:44:19,728Z [2026-12-28 11:44:19,727][main][INFO]- chao test result : false.\n"
+        "2026-12-28T11:44:20,000Z test_name: eo-chaos-streams\n"
+    )
+
+    result = archiver.run("bigloop-c2", job_log=job_log, bundle=None)
+
+    assert result.returncode == 0, result.stderr
+    summary = (archiver.archived_dirs()[0] / "summary.md").read_text(encoding="utf-8")
+    assert "processor wedge: accounted 994/1000 messages" in summary
+
+
 def test_the_triage_is_run_from_the_archivers_own_directory(archiver: Archiver) -> None:
     result = archiver.run("bigloop-c1", bundle={"artifacts/build-info.txt": BUILD_INFO})
 
