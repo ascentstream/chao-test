@@ -14,9 +14,11 @@
 package com.ascentsream.tests.kop.common;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.util.Properties;
+import org.apache.kafka.clients.consumer.ConsumerConfig;
 import org.apache.kafka.clients.producer.ProducerConfig;
 import org.junit.jupiter.api.Test;
 
@@ -50,5 +52,25 @@ class KafkaClientUtilsTest {
         assertTrue(config.getBoolean(ProducerConfig.ENABLE_IDEMPOTENCE_CONFIG),
             "the settings stay those of an exactly-once producer");
         assertEquals(TRANSACTIONAL_ID, config.getString(ProducerConfig.TRANSACTIONAL_ID_CONFIG));
+    }
+
+    @Test
+    void aConsumerWhoseOffsetsAreCommittedByItsTransactionsDoesNotCommitThemItself() {
+        Properties props = KafkaClientUtils.transactionalConsumerProperties(BOOTSTRAP, "group-1");
+        // parsing the settings as a consumer config also proves they are a valid combination
+        ConsumerConfig config = new ConsumerConfig(props);
+
+        assertFalse(config.getBoolean(ConsumerConfig.ENABLE_AUTO_COMMIT_CONFIG),
+                "the fetch position must not be a second writer of the offsets");
+        assertEquals("read_committed", config.getString(ConsumerConfig.ISOLATION_LEVEL_CONFIG));
+    }
+
+    @Test
+    void anOrdinaryConsumerStillCommitsItsPositionsByItself() {
+        Properties props = KafkaClientUtils.consumerProperties(BOOTSTRAP, "group-1", true, true);
+        ConsumerConfig config = new ConsumerConfig(props);
+
+        assertTrue(config.getBoolean(ConsumerConfig.ENABLE_AUTO_COMMIT_CONFIG));
+        assertEquals("read_committed", config.getString(ConsumerConfig.ISOLATION_LEVEL_CONFIG));
     }
 }

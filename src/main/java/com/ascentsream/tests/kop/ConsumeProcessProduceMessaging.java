@@ -18,6 +18,7 @@ import static com.ascentsream.tests.kop.common.Constants.DATA_ROOT_PATH;
 import com.ascentsream.tests.kop.common.CompactionFodder;
 import com.ascentsream.tests.kop.common.DataUtil;
 import com.ascentsream.tests.kop.common.HarnessMain;
+import com.ascentsream.tests.kop.common.InputProgress;
 import com.ascentsream.tests.kop.common.KafkaClientUtils;
 import com.ascentsream.tests.kop.common.PulsarClientUtils;
 import com.ascentsream.tests.kop.common.SetCheck;
@@ -28,10 +29,12 @@ import java.nio.file.Paths;
 import java.time.Duration;
 import java.util.Arrays;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.apache.kafka.clients.admin.AdminClient;
+import org.apache.kafka.clients.consumer.ConsumerGroupMetadata;
 import org.apache.kafka.clients.consumer.ConsumerRecord;
 import org.apache.kafka.clients.consumer.ConsumerRecords;
 import org.apache.kafka.clients.consumer.KafkaConsumer;
@@ -56,7 +59,9 @@ import org.slf4j.LoggerFactory;
  * point), then verify the output topic with a fresh read_committed group: every input record
  * that reached a committed transaction must appear exactly once, transformed; records of
  * batches whose commit outcome stayed unknown are skipped and accounted, as in the
- * exactly-once harness; nothing else may appear.
+ * exactly-once harness; nothing else may appear. A record that a rebalance hands back after
+ * its transaction committed is not processed again: its coming back means the committed
+ * offset went backward, and fails the run.
  */
 public class ConsumeProcessProduceMessaging {
 
@@ -130,7 +135,7 @@ public class ConsumeProcessProduceMessaging {
                 ConsumerRecords<String, Integer> records = consumer.poll(Duration.ofMillis(500));
                 if (records.isEmpty()) {
                     if (System.currentTimeMillis() - lastRecordAt >= VERIFY_IDLE_MS
-                            && receivedTotal.get() >= processed.committed) {
+                            && receivedTotal.get() >= processed.progress.committed()) {
                         break;
                     }
                     continue;
@@ -146,13 +151,19 @@ public class ConsumeProcessProduceMessaging {
         }
         DataUtil.writeStringToFile(csv.toString(), outReceivedFile);
 
+        int committed = processed.progress.committed();
+        int skipped = processed.progress.skipped();
         SetCheck.Outcome outcome =
                 SetCheck.compare(processed.committedCounts, received, processed.skippedCounts);
-        boolean accounted = processed.committed + processed.skipped == fed;
-        boolean checkSuc = outcome.ok() && accounted && receivedTotal.get() >= processed.committed;
+        boolean accounted = committed + skipped == fed;
+        // a record delivered again after its transaction committed means the committed offset
+        // of its partition went backward: exactly-once does not hold, whatever the output looks like
+        boolean deliveredAgain = processed.progress.deliveredAgainCount() > 0;
+        boolean checkSuc =
+                outcome.ok() && accounted && receivedTotal.get() >= committed && !deliveredAgain;
         log.info("number of fed records : {}", fed);
-        log.info("number of processed-and-committed records : {}", processed.committed);
-        log.info("number of skipped records (ambiguous commit) : {}", processed.skipped);
+        log.info("number of processed-and-committed records : {}", committed);
+        log.info("number of skipped records (ambiguous commit) : {}", skipped);
         log.info("number of output records received : {}", receivedTotal.get());
         outcome.missing().stream().limit(20)
                 .forEach(m -> log.warn("committed but missing in the output: {}", m));
@@ -162,9 +173,16 @@ public class ConsumeProcessProduceMessaging {
                 .forEach(f -> log.warn("in the output although never committed: {}", f));
         if (!accounted) {
             log.error("processor accounting: committed {} + skipped {} != fed {}",
-                    processed.committed, processed.skipped, fed);
+                    committed, skipped, fed);
         }
-        log.info("sent msg : suc {}, failed {}, total {}.", processed.committed, processed.skipped, fed);
+        if (deliveredAgain) {
+            List<String> named = processed.progress.deliveredAgainExamples(20);
+            log.error("{} input records were delivered again after their transaction had committed "
+                            + "(the committed offsets went backward): {}{}",
+                    processed.progress.deliveredAgainCount(), named,
+                    named.size() < processed.progress.deliveredAgainCount() ? ", ..." : "");
+        }
+        log.info("sent msg : suc {}, failed {}, total {}.", committed, skipped, fed);
         log.info("streams test end");
         log.info("chao test result : {}.", checkSuc);
 
@@ -206,27 +224,40 @@ public class ConsumeProcessProduceMessaging {
         // the transformed values of records whose commit outcome stayed unknown: seeing
         // them in the output is correct (they committed), not seeing them is too
         final Map<String, Map<Integer, Long>> skippedCounts = new HashMap<>();
-        int committed;
-        int skipped;
+        final InputProgress progress;
+
+        ProcessResult(int fed) {
+            this.progress = new InputProgress(fed);
+        }
     }
 
     /** The transactional producer of the processing phase, replaceable as a whole. */
-    private static final class TxnProducer {
-        private final String bootstrapServers;
+    static final class TxnProducer {
+        /** Makes the producer; called again with the same id when the producer is recreated. */
+        interface Factory {
+            KafkaProducer<String, Integer> make(String transactionalId);
+        }
+
+        private final Factory factory;
         private final String transactionalId;
         KafkaProducer<String, Integer> producer;
 
         TxnProducer(String bootstrapServers) {
-            this.bootstrapServers = bootstrapServers;
+            this(transactionalId -> KafkaClientUtils.getKafkaProducer(bootstrapServers, transactionalId));
+        }
+
+        TxnProducer(Factory factory) {
+            this.factory = factory;
             this.transactionalId = "streams-" + System.currentTimeMillis();
-            this.producer = KafkaClientUtils.getKafkaProducer(bootstrapServers, transactionalId);
+            this.producer = factory.make(transactionalId);
             this.producer.initTransactions();
         }
 
         /** true when the record's transaction committed, false when its outcome stayed unknown. */
         boolean processOne(ConsumerRecord<String, Integer> record, String outTopic,
-                           KafkaConsumer<String, Integer> consumer) {
+                           ConsumerGroupMetadata group) {
             for (int round = 1; round <= 5; round++) {
+                boolean commitAsked = false;
                 try {
                     producer.beginTransaction();
                     producer.send(new ProducerRecord<>(outTopic, record.key(), record.value() + TRANSFORM))
@@ -234,17 +265,24 @@ public class ConsumeProcessProduceMessaging {
                     Map<TopicPartition, OffsetAndMetadata> offsets = new HashMap<>();
                     offsets.put(new TopicPartition(record.topic(), record.partition()),
                             new OffsetAndMetadata(record.offset() + 1));
-                    producer.sendOffsetsToTransaction(offsets, consumer.groupMetadata());
+                    producer.sendOffsetsToTransaction(offsets, group);
+                    commitAsked = true;
                     producer.commitTransaction();
                     return true;
                 } catch (ProducerFencedException | OutOfOrderSequenceException e) {
                     log.warn("processor fenced (round {}), recreating the producer and retrying", round, e);
                     recreate();
                 } catch (TimeoutException e) {
-                    // ambiguous: the EndTxn may still complete broker-side. Do not resend -
-                    // a duplicate output would be this test's own making.
-                    log.error("commit of one record timed out, outcome unknown, skip it", e);
-                    return false;
+                    if (commitAsked) {
+                        // ambiguous: the EndTxn may still complete broker-side. Do not resend -
+                        // a duplicate output would be this test's own making.
+                        log.error("commit of one record timed out, outcome unknown, skip it", e);
+                        return false;
+                    }
+                    // the transaction is still open, and nothing was asked of the EndTxn yet
+                    log.warn("transaction of one record stalled before its commit (round {}), "
+                            + "aborting and retrying", round, e);
+                    abortOrRecreate();
                 } catch (Exception e) {
                     log.warn("process one record error (round {}), aborting and retrying", round, e);
                     abortOrRecreate();
@@ -284,7 +322,7 @@ public class ConsumeProcessProduceMessaging {
             // the same: a stable id is what makes InitProducerId bump the epoch and fence
             // any zombie of this producer.
             for (int attempt = 1; attempt <= 5; attempt++) {
-                producer = KafkaClientUtils.getKafkaProducer(bootstrapServers, transactionalId);
+                producer = factory.make(transactionalId);
                 try {
                     producer.initTransactions();
                     return;
@@ -309,18 +347,18 @@ public class ConsumeProcessProduceMessaging {
     private static ProcessResult process(String bootstrapServers, String group,
                                          String inTopic, String outTopic, int fed,
                                          long maxWaitingTime) {
-        ProcessResult result = new ProcessResult();
+        ProcessResult result = new ProcessResult(fed);
         TxnProducer producer = new TxnProducer(bootstrapServers);
         try (KafkaConsumer<String, Integer> consumer =
-                     KafkaClientUtils.getKafkaConsumer(bootstrapServers, group, true)) {
+                     KafkaClientUtils.getKafkaConsumerCommittingInTransactions(bootstrapServers, group)) {
             consumer.subscribe(Arrays.asList(inTopic));
             long start = System.currentTimeMillis();
-            while (result.committed + result.skipped < fed) {
+            while (!result.progress.done()) {
                 long waited = System.currentTimeMillis() - start;
                 if (waited > maxWaitingTime * 1000) {
                     log.info("Waiting for {} s exceed {} s, will exit!", waited / 1000, maxWaitingTime);
                     log.error("processor wedge: accounted {}/{} messages",
-                            result.committed + result.skipped, fed);
+                            result.progress.committed() + result.progress.skipped(), fed);
                     break;
                 }
                 ConsumerRecords<String, Integer> records = consumer.poll(Duration.ofMillis(500));
@@ -328,18 +366,24 @@ public class ConsumeProcessProduceMessaging {
                     continue;
                 }
                 for (ConsumerRecord<String, Integer> record : records) {
-                    if (producer.processOne(record, outTopic, consumer)) {
+                    // a rebalance hands back records whose transaction committed; processing one
+                    // again would put a second copy of it in the output
+                    if (result.progress.deliveredAgain(record.partition(), record.offset())) {
+                        continue;
+                    }
+                    if (producer.processOne(record, outTopic, consumer.groupMetadata())) {
                         result.committedCounts.computeIfAbsent(outTopic, __ -> new HashMap<>())
                                 .merge(record.value() + TRANSFORM, 1L, Long::sum);
-                        result.committed++;
+                        result.progress.committed(record.partition(), record.offset());
                     } else {
                         result.skippedCounts.computeIfAbsent(outTopic, __ -> new HashMap<>())
                                 .merge(record.value() + TRANSFORM, 1L, Long::sum);
-                        result.skipped++;
+                        result.progress.skipped(record.partition(), record.offset());
                     }
                 }
                 log.info("processed {}/{} input records (committed {}, skipped {})",
-                        result.committed + result.skipped, fed, result.committed, result.skipped);
+                        result.progress.committed() + result.progress.skipped(), fed,
+                        result.progress.committed(), result.progress.skipped());
             }
         } finally {
             producer.close();

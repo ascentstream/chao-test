@@ -130,18 +130,37 @@ public final class KafkaClientUtils {
 
     public static KafkaConsumer<String, Integer> getKafkaConsumer(final String bootstrapServers, String group,
                                                                   boolean isTransaction) {
+        return createKafkaConsumerUntilSuc(consumerProperties(bootstrapServers, group, isTransaction, true));
+    }
+
+    /**
+     * A consumer that takes part in transactions ({@code sendOffsetsToTransaction}): its offsets
+     * are committed by those transactions, and an auto-commit of the fetch position would be a
+     * second writer of the same offsets - the coordinator warns about mixing the two.
+     */
+    public static KafkaConsumer<String, Integer> getKafkaConsumerCommittingInTransactions(
+            String bootstrapServers, String group) {
+        return createKafkaConsumerUntilSuc(transactionalConsumerProperties(bootstrapServers, group));
+    }
+
+    static Properties transactionalConsumerProperties(String bootstrapServers, String group) {
+        return consumerProperties(bootstrapServers, group, true, false);
+    }
+
+    static Properties consumerProperties(String bootstrapServers, String group, boolean isTransaction,
+                                         boolean commitsItsOffsets) {
         Properties props = new Properties();
         props.put(ProducerConfig.BOOTSTRAP_SERVERS_CONFIG, bootstrapServers);
         props.put(ConsumerConfig.KEY_DESERIALIZER_CLASS_CONFIG, StringDeserializer.class);
         props.put(ConsumerConfig.VALUE_DESERIALIZER_CLASS_CONFIG, IntegerDeserializer.class);
         props.put(ConsumerConfig.AUTO_OFFSET_RESET_CONFIG, "earliest");
         props.put(ConsumerConfig.GROUP_ID_CONFIG, group);
-        props.put(ConsumerConfig.ENABLE_AUTO_COMMIT_CONFIG, true);
+        props.put(ConsumerConfig.ENABLE_AUTO_COMMIT_CONFIG, commitsItsOffsets);
         props.put(ConsumerConfig.AUTO_COMMIT_INTERVAL_MS_CONFIG, 1000);
         if (isTransaction) {
             props.put(ConsumerConfig.ISOLATION_LEVEL_CONFIG, "read_committed");
         }
-        return createKafkaConsumerUntilSuc(props);
+        return props;
     }
 
     public static AdminClient createKafkaAdmin(String bootstrapServers) {
