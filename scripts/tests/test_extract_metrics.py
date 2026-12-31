@@ -286,6 +286,44 @@ def test_a_log_without_a_verdict_is_not_mistaken_for_a_pass() -> None:
     assert m["harness"] == "unknown"
 
 
+# 2026-12-31: the platform's Kafka handler stopped committing offsets inside a transaction. The
+# streams lane says so at its first record instead of failing record by record until its budget
+# runs out; its verdict is neither a pass nor a failure.
+NOT_APPLICABLE_LOG = """[2026-12-31 02:43:13,721][main][INFO][com.ascentsream.tests.kop.ConsumeProcessProduceMessaging:116]- fed 1000 of 1000 input records (0 failed for good)
+[2026-12-31 02:43:19,175][main][WARN][com.ascentsream.tests.kop.ConsumeProcessProduceMessaging:125]- not applicable: this platform does not commit offsets inside a transaction (The node does not support ADD_OFFSETS_TO_TXN); nothing of this lane was tested
+[2026-12-31 02:43:19,176][main][INFO][com.ascentsream.tests.kop.ConsumeProcessProduceMessaging:187]- streams test end
+[2026-12-31 02:43:19,177][main][INFO][com.ascentsream.tests.kop.ConsumeProcessProduceMessaging:188]- chao test result : not applicable.
+"""
+
+
+@pytest.mark.unit
+def test_a_lane_that_is_not_applicable_is_neither_a_pass_nor_a_failure() -> None:
+    m = extract_metrics.parse_iteration(NOT_APPLICABLE_LOG)
+
+    assert m["verdict"] == "not-applicable"
+    assert m["harness"] == "streams-eos"
+    assert m["duration_s"] == pytest.approx(5.5, abs=0.1)
+
+
+@pytest.mark.integration
+def test_the_report_of_a_collect_names_the_iterations_that_were_not_applicable(
+    tmp_path, capsys
+) -> None:
+    iters = tmp_path / "artifacts" / "chao-test" / "iterations"
+    iters.mkdir(parents=True)
+    (iters / "iter-1.log").write_text(NOT_APPLICABLE_LOG, encoding="utf-8")
+
+    assert extract_metrics.main([str(tmp_path / "artifacts")]) == 0
+
+    written = json.loads(
+        (tmp_path / "artifacts" / "metrics" / "iter-1.json").read_text(encoding="utf-8")
+    )
+    assert written["verdict"] == "not-applicable"
+    report = capsys.readouterr().out
+    assert "red iterations: none" in report
+    assert "not applicable iterations: 1" in report
+
+
 @pytest.mark.unit
 def test_the_chaos_timing_adds_the_window_and_the_time_needed_after_it() -> None:
     with_timing = extract_metrics.parse_iteration(EO_LOG, TIMING)

@@ -22,6 +22,9 @@ scripts/run-iterations.sh records next to it):
   stall_ok / terminal_stall_ms
   after_chaos_s          time the test still needed after the chaos lifted
 
+A lane whose subject the platform does not provide ends with the verdict "not applicable"
+(the harness's words). Its record says "not-applicable": not a pass, not a failure, no sample.
+
 Usage: extract_metrics.py <artifacts-root> [<output-dir>]     (default output: <artifacts-root>/metrics)
 """
 
@@ -98,6 +101,9 @@ BUDGET_LINE = r"Waiting for (\d+) s exceed (\d+) s, will exit!"
 # the harnesses whose runs can end with a producer that stopped for good, and that print
 # the producer-wedge line when it happens (scripts/triage.py keys on it)
 WEDGE_HARNESSES = ("exactly-once", "streams-eos", "interleave-eos")
+
+# what a lane answers whose subject the platform does not provide: not a pass, not a failure
+NOT_APPLICABLE = "not-applicable"
 
 
 def harness_of(log_text: str) -> str:
@@ -248,12 +254,12 @@ def chaos_window(timing_text: str | None, end_ms: int | None) -> dict[str, Any]:
 def parse_iteration(log_text: str, timing_text: str | None = None) -> dict[str, Any]:
     """The metrics of one iteration: None for what its log does not say, 0 for what it reports none of."""
     start_ms, end_ms = time_range_ms(log_text, harness_time_ms)
-    verdict = last_match(r"chao test result : (true|false)\.", log_text)
+    verdict = last_match(r"chao test result : (true|false|not applicable)\.", log_text)
     harness = harness_of(log_text)
     return {
         "iteration": None,
         "harness": harness,
-        "verdict": None if verdict is None else verdict.group(1) == "true",
+        "verdict": None if verdict is None else _verdict(verdict.group(1)),
         "duration_s": (
             None if start_ms is None else round((end_ms - start_ms) / 1000, 1)
         ),
@@ -332,13 +338,26 @@ def main(argv: list[str]) -> int:
         sys.stderr.write(__doc__.rsplit("Usage:", 1)[1].strip() + "\n")
         return 2
     records = collect(argv[0], argv[1] if len(argv) == 2 else None)
-    red = [str(record["iteration"]) for record in records if record["verdict"] is False]
     out = argv[1] if len(argv) == 2 else str(Path(argv[0]) / "metrics")
     sys.stdout.write(
         f"metrics: {len(records)} iteration(s) written to {out}; "
-        f"red iterations: {', '.join(red) if red else 'none'}\n"
+        f"red iterations: {_with_verdict(records, False)}; "
+        f"not applicable iterations: {_with_verdict(records, NOT_APPLICABLE)}\n"
     )
     return 0
+
+
+def _with_verdict(records: list[dict[str, Any]], verdict: Any) -> str:
+    """The iterations that ended with this verdict, by number; 'none' without any."""
+    numbers = [
+        str(record["iteration"]) for record in records if record["verdict"] == verdict
+    ]
+    return ", ".join(numbers) if numbers else "none"
+
+
+def _verdict(word: str) -> bool | str:
+    """What the harness said, as the record states it."""
+    return NOT_APPLICABLE if word == "not applicable" else word == "true"
 
 
 def _int(match: re.Match | None, group: int) -> int | None:

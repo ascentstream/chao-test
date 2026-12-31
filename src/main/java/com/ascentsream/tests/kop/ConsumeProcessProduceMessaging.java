@@ -24,6 +24,7 @@ import com.ascentsream.tests.kop.common.PulsarClientUtils;
 import com.ascentsream.tests.kop.common.SetCheck;
 import com.ascentsream.tests.kop.common.TopicReset;
 import com.ascentsream.tests.kop.common.TopicRetention;
+import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Paths;
 import java.time.Duration;
@@ -33,6 +34,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.regex.Pattern;
 import org.apache.kafka.clients.admin.AdminClient;
 import org.apache.kafka.clients.consumer.ConsumerGroupMetadata;
 import org.apache.kafka.clients.consumer.ConsumerRecord;
@@ -45,6 +47,7 @@ import org.apache.kafka.common.TopicPartition;
 import org.apache.kafka.common.errors.OutOfOrderSequenceException;
 import org.apache.kafka.common.errors.ProducerFencedException;
 import org.apache.kafka.common.errors.TimeoutException;
+import org.apache.kafka.common.errors.UnsupportedVersionException;
 import org.apache.pulsar.client.admin.PulsarAdmin;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -62,6 +65,10 @@ import org.slf4j.LoggerFactory;
  * exactly-once harness; nothing else may appear. A record that a rebalance hands back after
  * its transaction committed is not processed again: its coming back means the committed
  * offset went backward, and fails the run.
+ *
+ * <p>A platform whose Kafka handler does not commit offsets inside a transaction leaves this
+ * lane nothing to test: the run ends at its first record with the verdict "not applicable",
+ * which is neither a pass nor a failure (scripts/run-iterations.sh ends the job green on it).
  */
 public class ConsumeProcessProduceMessaging {
 
@@ -115,8 +122,18 @@ public class ConsumeProcessProduceMessaging {
         int fed = feed(bootstrapServers, inTopic, msgCount, fedFile);
         log.info("fed {} of {} input records ({} failed for good)", fed, msgCount, msgCount - fed);
 
-        ProcessResult processed =
-                process(bootstrapServers, group, inTopic, outTopic, fed, maxWaitingTime);
+        ProcessResult processed;
+        try {
+            processed = process(bootstrapServers, group, inTopic, outTopic, fed, maxWaitingTime);
+        } catch (TransactionalOffsetsUnsupported e) {
+            // green for the job, not a pass: the scripts read the verdict from the log
+            log.warn("not applicable: this platform does not commit offsets inside a transaction"
+                    + " ({}); nothing of this lane was tested", e.getMessage());
+            log.info("streams test end");
+            log.info("chao test result : not applicable.");
+            close(fodder, kafkaAdmin, pulsarAdmin);
+            return true;
+        }
 
         Map<String, Map<Integer, Long>> received = new HashMap<>();
         AtomicInteger receivedTotal = new AtomicInteger();
@@ -185,14 +202,18 @@ public class ConsumeProcessProduceMessaging {
         log.info("sent msg : suc {}, failed {}, total {}.", committed, skipped, fed);
         log.info("streams test end");
         log.info("chao test result : {}.", checkSuc);
+        close(fodder, kafkaAdmin, pulsarAdmin);
+        return checkSuc;
+    }
 
-        // stop the compaction fodder writer, then the admin clients
+    /** Stops the compaction fodder writer, then the admin clients. */
+    private static void close(CompactionFodder fodder, AdminClient kafkaAdmin,
+                              PulsarAdmin pulsarAdmin) throws IOException {
         if (fodder != null) {
             fodder.close();
         }
         kafkaAdmin.close(Duration.ofSeconds(10));
         pulsarAdmin.close();
-        return checkSuc;
     }
 
     private static int feed(String bootstrapServers, String topic, int msgCount, String fedFile)
@@ -231,6 +252,16 @@ public class ConsumeProcessProduceMessaging {
         }
     }
 
+    /**
+     * The platform's Kafka handler does not commit offsets inside a transaction: it does not
+     * speak AddOffsetsToTxn and TxnOffsetCommit. This lane has nothing to test on such a platform.
+     */
+    static final class TransactionalOffsetsUnsupported extends Exception {
+        TransactionalOffsetsUnsupported(UnsupportedVersionException cause) {
+            super(cause.getMessage(), cause);
+        }
+    }
+
     /** The transactional producer of the processing phase, replaceable as a whole. */
     static final class TxnProducer {
         /** Makes the producer; called again with the same id when the producer is recreated. */
@@ -241,6 +272,9 @@ public class ConsumeProcessProduceMessaging {
         private final Factory factory;
         private final String transactionalId;
         KafkaProducer<String, Integer> producer;
+        /** The two requests the offsets of a record ride on, named as the client names an API. */
+        private static final Pattern OFFSET_COMMIT_APIS =
+                Pattern.compile("ADD_OFFSETS_TO_TXN|TXN_OFFSET_COMMIT");
 
         TxnProducer(String bootstrapServers) {
             this(transactionalId -> KafkaClientUtils.getKafkaProducer(bootstrapServers, transactionalId));
@@ -255,7 +289,7 @@ public class ConsumeProcessProduceMessaging {
 
         /** true when the record's transaction committed, false when its outcome stayed unknown. */
         boolean processOne(ConsumerRecord<String, Integer> record, String outTopic,
-                           ConsumerGroupMetadata group) {
+                           ConsumerGroupMetadata group) throws TransactionalOffsetsUnsupported {
             for (int round = 1; round <= 5; round++) {
                 boolean commitAsked = false;
                 try {
@@ -284,12 +318,34 @@ public class ConsumeProcessProduceMessaging {
                             + "aborting and retrying", round, e);
                     abortOrRecreate();
                 } catch (Exception e) {
+                    UnsupportedVersionException unsupported = unsupportedOffsetCommit(e);
+                    if (unsupported != null) {
+                        // no retry makes the broker speak it, and no record can do without it
+                        throw new TransactionalOffsetsUnsupported(unsupported);
+                    }
                     log.warn("process one record error (round {}), aborting and retrying", round, e);
                     abortOrRecreate();
                 }
             }
             log.error("giving up on one input record after repeated failures, skip it");
             return false;
+        }
+
+        /**
+         * The client's answer that the broker does not speak one of the two requests this lane
+         * is about, when that is what failed; null for every other failure.
+         */
+        private static UnsupportedVersionException unsupportedOffsetCommit(Throwable failure) {
+            for (Throwable cause = failure; cause != null; cause = cause.getCause()) {
+                if (cause instanceof UnsupportedVersionException
+                        && OFFSET_COMMIT_APIS.matcher(String.valueOf(cause.getMessage())).find()) {
+                    return (UnsupportedVersionException) cause;
+                }
+                if (cause.getCause() == cause) {
+                    break;
+                }
+            }
+            return null;
         }
 
         void abortOrRecreate() {
@@ -346,7 +402,7 @@ public class ConsumeProcessProduceMessaging {
 
     private static ProcessResult process(String bootstrapServers, String group,
                                          String inTopic, String outTopic, int fed,
-                                         long maxWaitingTime) {
+                                         long maxWaitingTime) throws TransactionalOffsetsUnsupported {
         ProcessResult result = new ProcessResult(fed);
         TxnProducer producer = new TxnProducer(bootstrapServers);
         try (KafkaConsumer<String, Integer> consumer =

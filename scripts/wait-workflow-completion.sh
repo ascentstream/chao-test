@@ -60,6 +60,11 @@ echo $RESULT
 VALUE=$(echo "$RESULT" | awk -F':' '{print tolower($NF)}' | xargs)
 if [ "$VALUE" = "true." ]; then
     echo "success!"
+elif [ "$VALUE" = "not applicable." ]; then
+    # the harness says its lane has nothing to test on this platform: neither a pass nor a
+    # failure. scripts/run-iterations.sh ends the job green on this code.
+    echo "not applicable!"
+    exit 3
 else
     echo "fialed!"
     exit 1

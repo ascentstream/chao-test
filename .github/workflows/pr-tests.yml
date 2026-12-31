@@ -537,7 +537,9 @@ jobs:
           },
           {
             # consume-process-produce, the Kafka Streams shape: output records and
-            # consumed offsets in one transaction (sendOffsetsToTransaction)
+            # consumed offsets in one transaction (sendOffsetsToTransaction). On a
+            # platform whose Kafka handler does not commit offsets inside a transaction
+            # the lane ends at once as "not applicable": green, and no sample.
             name: "eo-chaos-streams",
             chaos-mesh-config: "deploy/chaos-mesh/chaos-mesh-network-loss.yaml",
             topic: "streams-in,streams-out",

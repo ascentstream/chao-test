@@ -107,6 +107,11 @@ if [ "${MAIN_CLASS:-}" = "com.ascentsream.tests.kop.ReplayConsumerMessaging" ]; 
   else
     echo "chao test result : true." > "$STUB_DIR/pod.log"
   fi
+elif [ -n "${STUB_NOT_APPLICABLE:-}" ]; then
+  # a lane whose subject the platform does not provide: it ends at its first record
+  printf '%s\n' "[2026-12-31 02:43:19,175][main][WARN][com.ascentsream.tests.kop.ConsumeProcessProduceMessaging:125]- not applicable: this platform does not commit offsets inside a transaction (The node does not support ADD_OFFSETS_TO_TXN); nothing of this lane was tested" \
+    "[2026-12-31 02:43:19,176][main][INFO]- streams test end" \
+    "[2026-12-31 02:43:19,177][main][INFO]- chao test result : not applicable." > "$STUB_DIR/pod.log"
 elif [ "$runs" = "${STUB_FAIL_AT:-}" ]; then
   printf '%s\n' "[2026-12-22 06:38:40,000][main][INFO]- working" \
     "[2026-12-22 06:38:41,000][txn-send-worker][ERROR][com.ascentsream.tests.kop.task.ProducerTransactionTask:162]- send batch 465 error" \
@@ -117,8 +122,10 @@ fi
 """
 
 WAIT = r"""#!/usr/bin/env bash
-# the stub of wait-workflow-completion.sh: streams the pod's output, fails on a false verdict
+# the stub of wait-workflow-completion.sh: streams the pod's output, fails on a false verdict,
+# and answers 3 for a lane that is not applicable on this platform
 cat "$STUB_DIR/pod.log"
+if grep -q "chao test result : not applicable" "$STUB_DIR/pod.log"; then exit 3; fi
 grep -q "chao test result : true" "$STUB_DIR/pod.log"
 """
 
@@ -487,6 +494,24 @@ class TestWaitForTheHarness:
 
         assert done.returncode != 0
 
+    @pytest.mark.integration
+    def test_a_lane_with_nothing_to_test_here_is_neither_a_pass_nor_a_failure(
+        self, waiting: Cluster
+    ) -> None:
+        # 2026-12-31: the platform's Kafka handler stopped committing offsets inside a
+        # transaction; the streams lane says so instead of failing record by record
+        waiting.set_pod_log(
+            [
+                "[2026-12-31 02:43:19,177][main][INFO]- chao test result : not applicable."
+            ]
+        )
+
+        done = waiting.run("wait-workflow-completion.sh")
+
+        assert done.returncode == 3
+        assert "not applicable" in done.stdout
+        assert "fialed!" not in done.stdout and "success!" not in done.stdout
+
 
 def iterations(cluster: Cluster) -> Path:
     return cluster.repo / "iterations"
@@ -574,6 +599,31 @@ class TestRunIterations:
             in done.stdout
         )
         assert len(cluster.logged("calls.log")) == 1
+
+    @pytest.mark.integration
+    def test_a_lane_that_is_not_applicable_ends_the_job_green_at_once(
+        self, cluster: Cluster
+    ) -> None:
+        # 2026-12-31: on a platform that does not commit offsets inside a transaction the
+        # streams lane failed record by record for eleven minutes, in each of its iterations
+        done = cluster.run(
+            "run-iterations.sh",
+            "t-na",
+            "deploy/x.yaml",
+            ITERATIONS="3",
+            STUB_NOT_APPLICABLE="1",
+        )
+
+        assert done.returncode == 0, done.stderr
+        assert "iteration-summary: iter-1=not-applicable" in done.stdout
+        assert "iteration 1 NOT APPLICABLE - stopping here" in done.stdout
+        assert (
+            len(cluster.logged("calls.log")) == 1
+        ), "the platform will not change meanwhile"
+        assert cluster.count("kube.log", "delete pod chao-test") == 0
+        assert "not applicable" in (iterations(cluster) / "iter-1.log").read_text(
+            encoding="utf-8"
+        )
 
 
 class TestRunIterationsEvidence:

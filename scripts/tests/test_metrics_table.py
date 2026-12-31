@@ -73,6 +73,38 @@ def test_records_are_summed_up_per_test() -> None:
 
 
 @pytest.mark.unit
+def test_iterations_that_were_not_applicable_are_counted_on_their_own() -> None:
+    # 2026-12-31: on a platform that does not commit offsets inside a transaction the streams
+    # lane ends at its first record with "not applicable": no sample, and no failure either
+    rows = metrics_table.summarize(
+        [
+            record("2026-12-31T02:43:00Z", source="eo-chaos-streams"),
+            record(
+                "2026-12-31T03:05:00Z",
+                source="eo-chaos-streams",
+                verdict="not-applicable",
+                duration_s=20.0,
+                send_failures=5,
+            ),
+            record(
+                "2026-12-31T03:30:00Z",
+                source="eo-chaos-streams",
+                verdict="not-applicable",
+                duration_s=20.0,
+            ),
+        ]
+    )
+
+    [streams] = rows
+    assert (streams["iterations"], streams["red"], streams["unknown"]) == (1, 0, 0)
+    assert streams["not_applicable"] == 2
+    assert (streams["send_failures"], streams["duration_p50"]) == (
+        0,
+        100.0,
+    ), "a lane that tested nothing is no sample"
+
+
+@pytest.mark.unit
 def test_the_time_window_is_applied_on_the_iteration_start() -> None:
     records = [
         {"source": "t", "start": "2026-12-22T06:00:00Z"},

@@ -12,6 +12,8 @@ Usage: metrics_table.py [--since ISO] [--until ISO] [<metrics-archive.zip> | <di
     next to the metrics directory). Prints a tab separated table.
 
 Percentiles take the nearest rank; iterations without a value are left out of it.
+A lane that was not applicable on the platform (its harness said so) is no sample either:
+those iterations are counted in their own column, not_applicable.
 """
 
 from __future__ import annotations
@@ -38,6 +40,7 @@ COLUMNS = (
     "iterations",
     "red",
     "unknown",
+    "not_applicable",
     *SUMS,
     "stall_p50",
     "stall_p90",
@@ -46,6 +49,8 @@ COLUMNS = (
     "duration_p50",
 )
 STALL = "max_resumed_stall_ms"
+# the verdict of a lane whose subject the platform did not provide (scripts/extract_metrics.py)
+NOT_APPLICABLE = "not-applicable"
 METRICS_ARCHIVE = re.compile(r"^metrics-(.+)\.zip$")
 RECORD = re.compile(r"iter-\d+\.json$")
 
@@ -130,19 +135,27 @@ def within(
 
 
 def _row(test: str, group: list[dict[str, Any]]) -> dict[str, Any]:
+    # a lane that was not applicable on the platform tested nothing: it is counted, not sampled
+    samples = [record for record in group if record.get("verdict") != NOT_APPLICABLE]
     return {
         "test": test,
-        "iterations": len(group),
-        "red": sum(record.get("verdict") is False for record in group),
-        "unknown": sum(record.get("verdict") is None for record in group),
-        **{column: sum(record.get(column) or 0 for record in group) for column in SUMS},
-        "stall_p50": percentile((record.get(STALL) for record in group), 50),
-        "stall_p90": percentile((record.get(STALL) for record in group), 90),
-        "stall_max": percentile((record.get(STALL) for record in group), 100),
+        "iterations": len(samples),
+        "red": sum(record.get("verdict") is False for record in samples),
+        "unknown": sum(record.get("verdict") is None for record in samples),
+        "not_applicable": len(group) - len(samples),
+        **{
+            column: sum(record.get(column) or 0 for record in samples)
+            for column in SUMS
+        },
+        "stall_p50": percentile((record.get(STALL) for record in samples), 50),
+        "stall_p90": percentile((record.get(STALL) for record in samples), 90),
+        "stall_max": percentile((record.get(STALL) for record in samples), 100),
         "after_chaos_p50": percentile(
-            (record.get("after_chaos_s") for record in group), 50
+            (record.get("after_chaos_s") for record in samples), 50
         ),
-        "duration_p50": percentile((record.get("duration_s") for record in group), 50),
+        "duration_p50": percentile(
+            (record.get("duration_s") for record in samples), 50
+        ),
     }
 
 

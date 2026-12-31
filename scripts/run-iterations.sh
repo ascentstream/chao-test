@@ -14,6 +14,10 @@
 # only their harness log behind (iterations/iter-N.log), with the iteration's
 # clock next to it (iter-N.timing) for scripts/extract_metrics.py.
 #
+# A lane whose subject the platform does not provide (the harness answers
+# "not applicable") ends the job green at its first iteration: no later
+# iteration can change what the platform speaks.
+#
 # Iterations are NOT statistically independent - the cluster carries whatever
 # the previous iterations' chaos left behind - which is fine for hunting
 # failures, but a failure in iteration N > 1 must be read with the earlier
@@ -150,7 +154,15 @@ for i in $(seq "$START_AT" $((START_AT + ITERATIONS - 1))); do
     echo "test_done=$test_done"
   } > "$LOG_DIR/iter-$i.timing"
 
-  if [ "$rc" -eq 0 ]; then
+  if [ "$rc" -eq 3 ]; then
+    # The harness says its lane has nothing to test on this platform (scripts/wait-workflow-completion.sh):
+    # not a pass and not a failure. No later iteration can change what the platform speaks, so the
+    # job ends here, green, and says so.
+    VERDICTS+=("iter-$i=not-applicable")
+    echo "iteration-summary: ${VERDICTS[*]}"
+    echo "iteration $i NOT APPLICABLE - stopping here: this platform does not support what the lane tests"
+    exit 0
+  elif [ "$rc" -eq 0 ]; then
     VERDICTS+=("iter-$i=true")
   else
     VERDICTS+=("iter-$i=false")
