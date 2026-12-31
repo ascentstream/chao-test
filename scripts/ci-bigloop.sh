@@ -7,7 +7,8 @@
 # The loop follows the newest sampling run (push or pull_request) of the branch: a new push
 # switches it to the new run. A run accepts at most 50 attempts, so when the rerun no longer
 # takes the loop stops loudly instead of re-analysing the same finished attempt forever - a
-# fresh push is needed then.
+# fresh push is needed then. A rerun request that is accepted but never answered is given
+# up after RERUN_POST_TIMEOUT seconds; whether it took is read from the attempt number.
 #
 # The goal is runner utilisation, so between cycles nothing is kept that nobody reads: a green
 # cycle preserves nothing at all and reruns at once; any other cycle preserves everything
@@ -22,7 +23,8 @@
 #
 # Environment: BRANCH (default: the branch of the checkout this script lives in), REPO
 # (default ascentstream/chao-test), WORKFLOW (default pr-tests.yml), LOG (default
-# <archive-dir>/ci-bigloop.log) and the knobs listed below. Needs gh, logged in.
+# <archive-dir>/ci-bigloop.log) and the knobs listed below. Needs gh, logged in, and perl
+# to bound a rerun request (without it the request is waited for as long as it takes).
 set -u
 
 usage='usage: ci-bigloop.sh <archive-dir> [deadline as ISO-UTC] [max cycles]'
@@ -45,6 +47,14 @@ RERUN_RETRY_SLEEP=${RERUN_RETRY_SLEEP:-30}
 # A cycle that fails this fast did not fail in a test: the build job, the checkout or the
 # network did. Rerunning burns the run's attempts (50 at most) without producing a sample.
 FAST_FAILURE_SECONDS=${FAST_FAILURE_SECONDS:-300}
+# A rerun request can be accepted and never answer: on 2026-12-30 each one held the loop
+# for over an hour while its attempt ran unseen. It is given up after this many seconds;
+# whether it took is read from the attempt number.
+RERUN_POST_TIMEOUT=${RERUN_POST_TIMEOUT:-90}
+# Right after a rerun the status can still answer the attempt before, so a "completed"
+# counts as the new attempt's result only once the run has been seen running, or has said
+# so for this long.
+RERUN_VISIBLE_SECONDS=${RERUN_VISIBLE_SECONDS:-120}
 
 say() { echo "$*" >> "$LOG"; }
 touch "$LOG"
@@ -108,6 +118,27 @@ run_attempt() {
   gh run view "$RUN" --repo "$REPO" --json attempt --jq '.attempt' 2>/dev/null
 }
 
+# How long an attempt ran by GitHub's clock, in seconds; empty when GitHub does not say.
+attempt_seconds() {
+  [ -n "${1:-}" ] || return 0
+  gh api "repos/$REPO/actions/runs/$RUN/attempts/$1" \
+      --jq '(.updated_at|fromdateiso8601) - (.run_started_at|fromdateiso8601)' 2>/dev/null
+}
+
+# Asks for a rerun and comes back within RERUN_POST_TIMEOUT come what may: gh waits for the
+# answer as long as it takes, and an answer that never comes must not hold the loop. A
+# request killed on the way out may still have been accepted; that is for the caller to read.
+request_rerun() {
+  local status=0
+  if command -v perl >/dev/null 2>&1; then
+    perl -e 'alarm shift; exec @ARGV' "$RERUN_POST_TIMEOUT" gh run rerun "$RUN" --repo "$REPO" >> "$LOG" 2>&1 || status=$?
+  else
+    gh run rerun "$RUN" --repo "$REPO" >> "$LOG" 2>&1 || true
+  fi
+  # 142 is gh killed by the alarm (128 + SIGALRM)
+  [ "$status" -ne 142 ] || say "rerun request gave no answer within ${RERUN_POST_TIMEOUT}s"
+}
+
 # Returns 1 only when the run is still finished after three tries: the rerun
 # did not take (the 50-attempt cap of a run, most likely).
 trigger_rerun() {
@@ -119,7 +150,7 @@ trigger_rerun() {
   esac
   before=$(run_attempt)
   for TRY in 1 2 3; do
-    gh run rerun "$RUN" --repo "$REPO" >> "$LOG" 2>&1 || true
+    request_rerun
     sleep $RERUN_SETTLE_SECONDS
     after=$(run_attempt)
     st=$(run_status)
@@ -175,9 +206,21 @@ esac
 
 for CYCLE in $(seq 1 "$MAX_CYCLES"); do
   [ "$(date +%s)" -ge "$DEADLINE" ] && { say "=== bigloop DONE deadline reached at cycle $CYCLE ==="; exit 0; }
-  say "=== cycle $CYCLE START $(date -u '+%H:%M:%SZ') run=$RUN attempt=$(run_attempt) ==="
+  ATTEMPT=$(run_attempt)
+  say "=== cycle $CYCLE START $(date -u '+%H:%M:%SZ') run=$RUN attempt=$ATTEMPT ==="
   CYCLE_STARTED_AT=$(date +%s)
+  # A "completed" read right after a rerun can be the attempt before (2026-12-30: four
+  # cycles were "completed" 4 seconds after their rerun): it ends the cycle only once the
+  # run has been seen running, or has said so for RERUN_VISIBLE_SECONDS.
+  SEEN_RUNNING=no
   while true; do
+    ST=$(run_status)
+    if [ -z "$ST" ]; then say "cycle $CYCLE: status query empty, aborting loop"; exit 1; fi
+    case "$ST" in completed*) ;; *) SEEN_RUNNING=yes; break;; esac
+    [ $(( $(date +%s) - CYCLE_STARTED_AT )) -lt "$RERUN_VISIBLE_SECONDS" ] || break
+    sleep $POLL
+  done
+  while [ "$SEEN_RUNNING" = yes ]; do
     ST=$(run_status)
     if [ -z "$ST" ]; then say "cycle $CYCLE: status query empty, aborting loop"; exit 1; fi
     case "$ST" in completed*) break;; esac
@@ -186,8 +229,15 @@ for CYCLE in $(seq 1 "$MAX_CYCLES"); do
   CONC=$(gh run view "$RUN" --repo "$REPO" --json conclusion --jq '.conclusion' 2>/dev/null)
   say "cycle $CYCLE COMPLETED: $CONC $(date -u '+%H:%M:%SZ')"
   if [ "$CONC" != "success" ] && [ $(( $(date +%s) - CYCLE_STARTED_AT )) -lt "$FAST_FAILURE_SECONDS" ]; then
-    say "ABORT: cycle $CYCLE failed in $(( $(date +%s) - CYCLE_STARTED_AT )) s - too fast for a test failure (build job, checkout or network). Loop stopped; nothing else runs unattended."
-    exit 1
+    # The loop's clock starts when it looks, not when the attempt does: one that ran in
+    # full while a rerun request held the loop is judged by how long GitHub saw it run.
+    RAN=$(attempt_seconds "$ATTEMPT")
+    if [ -n "$RAN" ] && [ "$RAN" -ge "$FAST_FAILURE_SECONDS" ]; then
+      say "cycle $CYCLE: the attempt ran $RAN s on its own"
+    else
+      say "ABORT: cycle $CYCLE failed in $(( $(date +%s) - CYCLE_STARTED_AT )) s - too fast for a test failure (build job, checkout or network). Loop stopped; nothing else runs unattended."
+      exit 1
+    fi
   fi
   if [ "$CONC" = "success" ]; then
     say "cycle $CYCLE: green - nothing preserved, straight to the next run"
@@ -206,7 +256,6 @@ for CYCLE in $(seq 1 "$MAX_CYCLES"); do
     # the metrics zips travel on into their own per-run directory: the trend
     # over cycles is the point of them (scripts/metrics_table.py reads it),
     # loop-last-cycle only ever holds the latest cycle's bundles
-    ATTEMPT=$(run_attempt)
     METRICS="$ARCHIVE_DIR/loop-metrics/run-$RUN/cycle-$CYCLE-attempt-${ATTEMPT:-unknown}"
     rm -rf "$METRICS"; mkdir -p "$METRICS"
     kept=0

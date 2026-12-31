@@ -49,6 +49,8 @@ def environment(state: pathlib.Path, stubs: pathlib.Path) -> dict[str, str]:
         "DOWNLOAD_JOBS": "4",
         "POLL": "0",
         "FAST_FAILURE_SECONDS": "0",
+        "RERUN_POST_TIMEOUT": "3",
+        "RERUN_VISIBLE_SECONDS": "0",
         "RERUN_SETTLE_SECONDS": "0",
         "RERUN_RETRY_SLEEP": "0",
         "STATUS_RETRIES": "3",
@@ -231,6 +233,118 @@ def test_the_loop_stops_when_a_cycle_fails_faster_than_a_test_can(loop: Loop) ->
     assert "too fast for a test failure" in loop.log_text()
     assert loop.downloaded() == []
     assert loop.count("gh run rerun") == 1
+
+
+def test_a_rerun_request_that_never_answers_does_not_hold_the_loop(loop: Loop) -> None:
+    # 2026-12-30, 17:57Z on: every rerun request was accepted, but its answer did not come
+    # back for over an hour and the loop sat waiting for it - one cycle an hour instead of
+    # three. The request is now given up after a few seconds; whether it took is read from
+    # the attempt number.
+    started = time.monotonic()
+    result, _ = loop.run(iso_in(120), cycles=2, GH_RERUN_HANG="300", RERUN_POST_TIMEOUT="2")
+
+    assert result.returncode == 0, result.stderr
+    assert time.monotonic() - started < 60, "the loop waited for the answer of a rerun request"
+    assert loop.count("event rerun-accepted") == 2, loop.calls()
+    assert loop.log_text().count("no answer within 2s") == 2
+    assert loop.log_text().count("cycle 1 COMPLETED: success") == 1
+    assert loop.log_text().count("cycle 2 COMPLETED: success") == 1
+    assert loop.downloaded() == []
+
+
+def test_a_red_attempt_that_ran_while_the_loop_was_held_is_still_archived(loop: Loop) -> None:
+    # the attempt ran its full 20 minutes while the loop sat on the hung rerun request. When
+    # the loop finally looked, the run was finished - and by the loop's own clock the cycle
+    # had lasted a few seconds. A red like that was reported as "too fast for a test
+    # failure" and never archived. The attempt's own duration decides now.
+    result, _ = loop.run(
+        iso_in(120),
+        cycles=1,
+        GH_RERUN_HANG="300",
+        RERUN_POST_TIMEOUT="2",
+        FAST_FAILURE_SECONDS="300",
+        GH_ATTEMPT_CONCLUSIONS="2:failure",
+        GH_FAILED_JOBS=FAILED_JOB,
+        GH_ATTEMPT_SECONDS="2:1200",
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert "too fast for a test failure" not in loop.log_text()
+    assert "the attempt ran 1200 s on its own" in loop.log_text()
+    assert loop.archived() == [f"{loop.archive}|{RUN_ID}|{FAILED_JOB}|bigloop-c1"]
+
+
+@pytest.mark.parametrize("answered", ["", "2:30"], ids=["unknown", "half a minute"])
+def test_a_red_attempt_that_ran_no_longer_than_the_loop_saw_still_stops_the_loop(
+    loop: Loop, answered: str
+) -> None:
+    # the attempt's own duration is asked for when the cycle looks too short; when GitHub
+    # does not know it, or says it was short indeed (the build job, the checkout, the
+    # network), the loop's own clock is right and the loop stops as before
+    result, _ = loop.run(
+        iso_in(120),
+        cycles=1,
+        GH_RERUN_HANG="300",
+        RERUN_POST_TIMEOUT="2",
+        FAST_FAILURE_SECONDS="300",
+        GH_ATTEMPT_CONCLUSIONS="2:failure",
+        GH_ATTEMPT_SECONDS=answered,
+    )
+
+    assert result.returncode == 1
+    assert "too fast for a test failure" in loop.log_text()
+    assert "on its own" not in loop.log_text()
+    assert loop.archived() == []
+    assert loop.downloaded() == []
+
+
+def test_a_rerun_that_is_refused_at_once_still_stops_the_loop(loop: Loop) -> None:
+    # the 50-attempt cap: refused right away, three times, and the loop stops - without
+    # mistaking the refusal for a request that never answered
+    result, _ = loop.run(iso_in(120), cycles=3, GH_RERUN_REFUSED="1")
+
+    assert result.returncode == 1
+    assert "cannot be rerun (attempt 1)" in loop.log_text()
+    assert loop.count("event rerun-refused") == 3, loop.calls()
+    assert "no answer within" not in loop.log_text()
+
+
+def test_a_status_that_still_says_completed_after_a_rerun_is_not_read_as_the_result(
+    loop: Loop,
+) -> None:
+    # right after a rerun the status can still answer the attempt before: on 2026-12-30 four
+    # cycles were "completed" 4 seconds after their rerun. Here three answers in a row are
+    # the stale success - the status, the status again, and the conclusion - and the new
+    # attempt fails.
+    result, _ = loop.run(
+        iso_in(120),
+        cycles=1,
+        GH_STALE_STATUSES="3",
+        RERUN_VISIBLE_SECONDS="5",
+        FAST_FAILURE_SECONDS="300",
+        GH_ATTEMPT_CONCLUSIONS="2:failure",
+        GH_FAILED_JOBS=FAILED_JOB,
+        GH_ATTEMPT_SECONDS="2:900",
+    )
+
+    assert result.returncode == 0, result.stderr
+    # all three stale answers were asked past before the real one was read
+    assert loop.count("event status-stale") == 3, loop.calls()
+    assert "cycle 1 COMPLETED: success" not in loop.log_text()
+    assert "cycle 1 COMPLETED: failure" in loop.log_text()
+    assert loop.archived() == [f"{loop.archive}|{RUN_ID}|{FAILED_JOB}|bigloop-c1"]
+
+
+def test_the_result_is_read_only_once_the_run_has_finished(loop: Loop) -> None:
+    # a run that is still going has no conclusion yet: four answers in a row say in
+    # progress (the loop asks once before its first cycle too), then the run completes
+    # green. Reading the conclusion while answers still say in progress gets "null".
+    result, _ = loop.run(iso_in(120), cycles=1, GH_RUNNING_ANSWERS="4")
+
+    assert result.returncode == 0, result.stderr
+    assert loop.count("event status-running") == 4, loop.calls()
+    assert "cycle 1 COMPLETED: success" in loop.log_text()
+    assert loop.archived() == []
 
 
 def test_no_rerun_is_triggered_once_the_deadline_has_passed(loop: Loop) -> None:

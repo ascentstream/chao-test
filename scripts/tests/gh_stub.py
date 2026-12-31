@@ -61,6 +61,16 @@ def failed_jobs() -> list[str]:
     return [job for job in env("GH_FAILED_JOBS").split(",") if job]
 
 
+def per_attempt(name: str) -> dict[int, str]:
+    """GH_ATTEMPT_CONCLUSIONS="2:failure,3:cancelled": a value per attempt number."""
+    table = {}
+    for item in env(name).split(","):
+        if ":" in item:
+            attempt, _, value = item.partition(":")
+            table[int(attempt)] = value
+    return table
+
+
 def artifact_names() -> list[str]:
     names = ["chao-test-image"]
     names += ["metrics-%02d" % i for i in range(int(env("GH_METRICS_COUNT", "0")))]
@@ -109,7 +119,7 @@ def view(argv: list[str]) -> int:
     fields = flag(argv, "--json")
     query = flag(argv, "--jq") if "--jq" in argv else ""
     state = read_state()
-    conclusion = env("GH_CONCLUSION", "success")
+    conclusion = per_attempt("GH_ATTEMPT_CONCLUSIONS").get(int(state["attempt"]), env("GH_CONCLUSION", "success"))
     if fields == "status,conclusion":
         # the run "runs" for this long before reporting itself completed
         time.sleep(float(env("GH_RUNNING_SECONDS", "0")))
@@ -121,6 +131,30 @@ def view(argv: list[str]) -> int:
             log("event status-failed")
             sys.stderr.write("stub gh: network error\n")
             return 1
+    if "running_answers" not in state:
+        state["running_answers"] = int(env("GH_RUNNING_ANSWERS", "0"))
+        write_state(state)
+    running = int(state["running_answers"])
+    if running > 0 and fields == "status,conclusion":
+        # the run is in progress (GH_RUNNING_ANSWERS answers in a row from the first query)
+        state["running_answers"] = running - 1
+        write_state(state)
+        log("event status-running")
+        sys.stdout.write("in_progress/-\n")
+        return 0
+    if running > 0 and fields == "conclusion":
+        # what GitHub answers for a run that is still going
+        sys.stdout.write("null\n")
+        return 0
+    stale = int(state.get("stale_statuses", 0))
+    if stale > 0 and fields in ("status,conclusion", "conclusion"):
+        # the answer GitHub gave right after a rerun on 2026-12-30: the attempt before,
+        # completed and green (GH_STALE_STATUSES answers per rerun)
+        state["stale_statuses"] = stale - 1
+        write_state(state)
+        log("event status-stale " + fields)
+        sys.stdout.write(("completed/" if fields == "status,conclusion" else "") + "success\n")
+        return 0
     answers = {
         ("attempt", ".attempt"): str(state["attempt"]),
         ("conclusion", ".conclusion"): conclusion,
@@ -153,6 +187,16 @@ def api(argv: list[str]) -> int:
         if query not in (".name", ".conclusion", ".completed_at", ".run_attempt"):
             return unhandled(argv)
         out = record[query[1:]] + "\n"
+    elif path.startswith("repos/%s/actions/runs/%s/attempts/" % (REPO, RUN)):
+        # how long that attempt ran, in seconds (GH_ATTEMPT_SECONDS="2:1200"); unknown otherwise
+        if query != "(.updated_at|fromdateiso8601) - (.run_started_at|fromdateiso8601)":
+            return unhandled(argv)
+        seconds = per_attempt("GH_ATTEMPT_SECONDS").get(int(path.rsplit("/", 1)[1]))
+        if seconds is None:
+            sys.stderr.write("stub gh: HTTP 404: attempt not found\n")
+            return 1
+        sys.stdout.write(seconds + "\n")
+        return 0
     else:
         return unhandled(argv)
     sys.stdout.write(out)
@@ -168,7 +212,23 @@ def main(argv: list[str]) -> int:
     elif argv[:2] == ["run", "rerun"]:
         state = read_state()
         state["attempt"] += 1
+        state["stale_statuses"] = int(env("GH_STALE_STATUSES", "0"))
         write_state(state)
+        log("event rerun-accepted %d" % state["attempt"])
+        if env("GH_RERUN_REFUSED"):
+            # what the 50-attempt cap looks like: refused at once, the attempt stays
+            state["attempt"] -= 1
+            write_state(state)
+            log("event rerun-refused")
+            sys.stderr.write("stub gh: HTTP 409: max number of attempts reached\n")
+            return 1
+        hang = float(env("GH_RERUN_HANG", "0"))
+        if hang:
+            # the request is accepted, but its answer does not come back for a long time
+            # (2026-12-30, 17:57Z on: over an hour each)
+            time.sleep(hang)
+            sys.stderr.write("stub gh: read tcp: operation timed out\n")
+            return 1
     elif argv[:2] == ["run", "download"]:
         return download(argv)
     elif argv[0] == "api":
