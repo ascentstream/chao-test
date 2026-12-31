@@ -21,11 +21,13 @@ echo $CLASSPATH
 #===========================================================================================
 # JVM Configuration
 #===========================================================================================
+# G1: the image runs Java 17 (Dockerfile), where the CMS collector these lines
+# used to request no longer exists; the extension mechanism that loaded the jars
+# from lib/ (-Djava.ext.dirs) was removed in Java 9, so lib/ is on the classpath.
 JAVA_OPT="${JAVA_OPT} -server -Xms256m -Xmx256m "
-JAVA_OPT="${JAVA_OPT} -XX:+UseConcMarkSweepGC -XX:+UseCMSCompactAtFullCollection -XX:CMSInitiatingOccupancyFraction=70 -XX:+CMSParallelRemarkEnabled -XX:SoftRefLRUPolicyMSPerMB=0 -XX:+CMSClassUnloadingEnabled -XX:SurvivorRatio=8 -XX:+DisableExplicitGC -XX:-UseParNewGC"
+JAVA_OPT="${JAVA_OPT} -XX:+UseG1GC -XX:MaxGCPauseMillis=100 -XX:SoftRefLRUPolicyMSPerMB=0 -XX:+DisableExplicitGC"
 JAVA_OPT="${JAVA_OPT} -XX:-OmitStackTraceInFastThrow"
 JAVA_OPT="${JAVA_OPT} -XX:-UseLargePages"
-JAVA_OPT="${JAVA_OPT} -Djava.ext.dirs=${BASE_DIR}/lib"
 JAVA_OPT="${JAVA_OPT} -Dlog4j.configurationFile=../conf/log4j2.xml"
-JAVA_OPT="${JAVA_OPT} -cp ${CLASSPATH}"
+JAVA_OPT="${JAVA_OPT} -cp ${CLASSPATH}:${BASE_DIR}/lib/*"
 $JAVA ${JAVA_OPT} $@

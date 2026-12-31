@@ -22,9 +22,12 @@ import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.atomic.AtomicInteger;
 import lombok.Data;
 import org.apache.kafka.clients.consumer.KafkaConsumer;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 @Data
 public class ConsumerTask {
+    private static final Logger log = LoggerFactory.getLogger(ConsumerTask.class);
     private final List<KafkaConsumer<String, Integer>> consumers = new ArrayList<>();
     private final List<ConsumerThread> consumerThreads = new ArrayList<>();
     // The total number of messages to be received.
@@ -56,9 +59,23 @@ public class ConsumerTask {
         receive();
     }
 
+    /**
+     * Stop all consumer threads and close the consumers. KafkaConsumer is not
+     * thread-safe, so the poll loop is broken with wakeup() and the thread is
+     * joined before close() is called - never concurrently with poll().
+     */
     public void close() throws InterruptedException {
-        consumerThreads.forEach(consumerThread -> consumerThread.setRunning(false));
-        Thread.sleep(2000);
+        for (int i = 0; i < consumerThreads.size(); i++) {
+            consumerThreads.get(i).setRunning(false);
+            consumers.get(i).wakeup();
+        }
+        for (ConsumerThread consumerThread : consumerThreads) {
+            consumerThread.join(30_000);
+            if (consumerThread.isAlive()) {
+                log.warn("consumer thread {} still alive after 30s", consumerThread.getName());
+            }
+        }
+        // threads are joined now, closing from this thread is safe
         consumers.forEach(consumer -> consumer.close());
     }
 

@@ -1,0 +1,26 @@
+# Configuration of the Python log tools in this directory (extract_metrics.py, triage.py,
+# metrics_table.py) and of their tests (tests/). Run them from the repository root with
+#   pytest scripts/tests          ruff check scripts          black scripts
+# Python 3.9 is the oldest version the tools have to run on (developer machines); the CI
+# runners are newer.
+
+[tool.ruff]
+target-version = "py39"
+
+[tool.ruff.lint.isort]
+known-first-party = ["chaolib", "extract_metrics", "metrics_table", "triage"]
+
+[tool.isort]
+# the same import order ruff enforces, so that both tools agree
+profile = "black"
+known_first_party = ["chaolib", "extract_metrics", "metrics_table", "triage"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+# the tools are plain scripts in this directory, not a package
+pythonpath = ["."]
+markers = [
+    "unit: pure functions, no filesystem",
+    "integration: reads or writes the filesystem",
+]
+addopts = "-p no:cacheprovider"

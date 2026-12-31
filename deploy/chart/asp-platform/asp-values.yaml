@@ -130,6 +130,10 @@ images:
         tag: ""
   bookie:
     repository: ascentstream/as-platform
+    # the bookkeeper-server jar from asp/bookkeeper commit 50d3888 (index-driven
+    # entry log compaction) is baked into the base chao-test-latest image itself;
+    # bookies use whatever tag CI passes via AS_PLATFORM_IMAGE_TAG like every
+    # other component - no per-component override
     tag: ""
     pullPolicy: IfNotPresent
   presto:
@@ -964,7 +968,38 @@ bookkeeper:
         -verbosegc
     extraOptions: []
     gcLoggingOptions: []
-  configData: {}
+  # compaction test profile (bookkeeper commit 50d3888): enable the new
+  # index-driven compaction path and make compaction actually run inside a
+  # ~10-minute test window (defaults are 300s/3600s intervals)
+  configData:
+    compactionUseLocationIndex: "true"
+    compactionLocationIndexMaxEntries: "1000000"
+    # ServerConfiguration.validate(): minor/majorCompactionInterval (seconds)*1000
+    # must be >= gcWaitTime (ms); the image default gcWaitTime=900000 rejected the
+    # shortened intervals at startup (bookies CrashLoopBackOff, all eo jobs red).
+    # gcWaitTime is lowered together - a faster GC poll is exactly what this
+    # compaction test profile wants anyway.
+    gcWaitTime: "10000"
+    # the operator hardcodes useTransactionalCompaction=true (bookie_config.go
+    # pointer.Bool(true)), which routes ALL compaction through
+    # TransactionalEntryLogCompactor - a separate class that never consults
+    # compactionUseLocationIndex. Setting false here switches to
+    # EntryLogCompactor (the upstream BK default) where the index-driven
+    # compaction path (asp/bookkeeper 50d3888) lives. Both paths are
+    # crash-safe (no data loss either way); the transactional variant is
+    # merely more elegant at crash RECOVERY via its .compacting/.compacted
+    # file lifecycle.
+    useTransactionalCompaction: "false"
+    # roll entry logs at 64KB (default 2GB never rolls inside a test run; 512KB was
+    # still marginal for the ~500KB-per-bookie workload - 64KB yields ~8-10 rolls; the
+    # the index-driven compaction path (commit 50d3888) several rounds per run
+    entryLogSizeLimit: "65536"
+    minorCompactionInterval: "30"
+    majorCompactionInterval: "120"
+    minorCompactionThreshold: "0.8"
+    majorCompactionThreshold: "0.9"
+    compactionRateByEntries: "10000"
+    compactionRateByBytes: "100000000"
   operator:
     adopt_existing: false
     updatePolicy: >
@@ -1320,6 +1355,12 @@ broker:
     managedLedgerDefaultEnsembleSize: "3"
     managedLedgerDefaultWriteQuorum: "3"
     managedLedgerDefaultAckQuorum: "2"
+    # compaction test profile: roll managed ledgers fast (defaults 50000 entries /
+    # 10 min minimum) so ledgers become non-active and deletable within the
+    # ~10-minute window - dead entries for entry-log compaction come only from
+    # deleted (trimmed) ledgers
+    managedLedgerMinLedgerRolloverTimeMinutes: "1"
+    managedLedgerMaxEntriesPerLedger: "500"
     PULSAR_PREFIX_systemTopicEnabled: "true"
     PULSAR_PREFIX_topicLevelPoliciesEnabled: "true"
     PULSAR_PREFIX_messageTraceFilter: ".*"

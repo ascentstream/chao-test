@@ -1,0 +1,480 @@
+# #424 targeted repro: short broker->client network-loss bursts.
+# Trigger recipe (issue ascentstream/asp-kop#424, live-captured in c12):
+# an in-flight produce LANDS but its ACK is lost -> client aborts the txn ->
+# the NEXT produce to the same partition gets the aborted entry's offset
+# echoed back (phantom ack) or collides with it. Each burst manufactures
+# ack-loss for whatever is in flight; each gap lets retries land and new
+# batches flow, re-arming the trap.
+#
+# Sized to the test, not the other way round: a green iteration of this job
+# runs about 110 s with 1000 msgs/topic (about 95 s after the chaos starts),
+# so 20 bursts (352 s) were cut off after the 6th when the iteration ended -
+# the workflow was then deleted half-way through its program. 10 bursts
+# (10 x 18 s - last gap = 172 s) with 2000 msgs/topic (about 190 s after the
+# chaos starts) put every burst inside the test window.
+apiVersion: chaos-mesh.org/v1alpha1
+kind: Workflow
+metadata:
+  name: asp-platform
+spec:
+  entry: entry
+  templates:
+    - name: entry
+      templateType: Serial
+      children:
+        - burst-1
+        - gap-1
+        - burst-2
+        - gap-2
+        - burst-3
+        - gap-3
+        - burst-4
+        - gap-4
+        - burst-5
+        - gap-5
+        - burst-6
+        - gap-6
+        - burst-7
+        - gap-7
+        - burst-8
+        - gap-8
+        - burst-9
+        - gap-9
+        - burst-10
+    - name: burst-1
+      deadline: 10s
+      templateType: NetworkChaos
+      networkChaos:
+        action: loss
+        direction: to
+        loss:
+          loss: '100'
+          correlation: '100'
+        mode: all
+        selector:
+          namespaces:
+            - pulsar-cluster
+          labelSelectors:
+            cluster: pulsar-asp
+            component: broker
+        target:
+          mode: all
+          selector:
+            namespaces:
+              - pulsar-cluster
+            labelSelectors:
+              app: chao-test
+    - name: gap-1
+      deadline: 8s
+      templateType: NetworkChaos
+      networkChaos:
+        action: loss
+        direction: to
+        loss:
+          loss: '0'
+          correlation: '100'
+        mode: all
+        selector:
+          namespaces:
+            - pulsar-cluster
+          labelSelectors:
+            cluster: pulsar-asp
+            component: broker
+        target:
+          mode: all
+          selector:
+            namespaces:
+              - pulsar-cluster
+            labelSelectors:
+              app: chao-test
+    - name: burst-2
+      deadline: 10s
+      templateType: NetworkChaos
+      networkChaos:
+        action: loss
+        direction: to
+        loss:
+          loss: '100'
+          correlation: '100'
+        mode: all
+        selector:
+          namespaces:
+            - pulsar-cluster
+          labelSelectors:
+            cluster: pulsar-asp
+            component: broker
+        target:
+          mode: all
+          selector:
+            namespaces:
+              - pulsar-cluster
+            labelSelectors:
+              app: chao-test
+    - name: gap-2
+      deadline: 8s
+      templateType: NetworkChaos
+      networkChaos:
+        action: loss
+        direction: to
+        loss:
+          loss: '0'
+          correlation: '100'
+        mode: all
+        selector:
+          namespaces:
+            - pulsar-cluster
+          labelSelectors:
+            cluster: pulsar-asp
+            component: broker
+        target:
+          mode: all
+          selector:
+            namespaces:
+              - pulsar-cluster
+            labelSelectors:
+              app: chao-test
+    - name: burst-3
+      deadline: 10s
+      templateType: NetworkChaos
+      networkChaos:
+        action: loss
+        direction: to
+        loss:
+          loss: '100'
+          correlation: '100'
+        mode: all
+        selector:
+          namespaces:
+            - pulsar-cluster
+          labelSelectors:
+            cluster: pulsar-asp
+            component: broker
+        target:
+          mode: all
+          selector:
+            namespaces:
+              - pulsar-cluster
+            labelSelectors:
+              app: chao-test
+    - name: gap-3
+      deadline: 8s
+      templateType: NetworkChaos
+      networkChaos:
+        action: loss
+        direction: to
+        loss:
+          loss: '0'
+          correlation: '100'
+        mode: all
+        selector:
+          namespaces:
+            - pulsar-cluster
+          labelSelectors:
+            cluster: pulsar-asp
+            component: broker
+        target:
+          mode: all
+          selector:
+            namespaces:
+              - pulsar-cluster
+            labelSelectors:
+              app: chao-test
+    - name: burst-4
+      deadline: 10s
+      templateType: NetworkChaos
+      networkChaos:
+        action: loss
+        direction: to
+        loss:
+          loss: '100'
+          correlation: '100'
+        mode: all
+        selector:
+          namespaces:
+            - pulsar-cluster
+          labelSelectors:
+            cluster: pulsar-asp
+            component: broker
+        target:
+          mode: all
+          selector:
+            namespaces:
+              - pulsar-cluster
+            labelSelectors:
+              app: chao-test
+    - name: gap-4
+      deadline: 8s
+      templateType: NetworkChaos
+      networkChaos:
+        action: loss
+        direction: to
+        loss:
+          loss: '0'
+          correlation: '100'
+        mode: all
+        selector:
+          namespaces:
+            - pulsar-cluster
+          labelSelectors:
+            cluster: pulsar-asp
+            component: broker
+        target:
+          mode: all
+          selector:
+            namespaces:
+              - pulsar-cluster
+            labelSelectors:
+              app: chao-test
+    - name: burst-5
+      deadline: 10s
+      templateType: NetworkChaos
+      networkChaos:
+        action: loss
+        direction: to
+        loss:
+          loss: '100'
+          correlation: '100'
+        mode: all
+        selector:
+          namespaces:
+            - pulsar-cluster
+          labelSelectors:
+            cluster: pulsar-asp
+            component: broker
+        target:
+          mode: all
+          selector:
+            namespaces:
+              - pulsar-cluster
+            labelSelectors:
+              app: chao-test
+    - name: gap-5
+      deadline: 8s
+      templateType: NetworkChaos
+      networkChaos:
+        action: loss
+        direction: to
+        loss:
+          loss: '0'
+          correlation: '100'
+        mode: all
+        selector:
+          namespaces:
+            - pulsar-cluster
+          labelSelectors:
+            cluster: pulsar-asp
+            component: broker
+        target:
+          mode: all
+          selector:
+            namespaces:
+              - pulsar-cluster
+            labelSelectors:
+              app: chao-test
+    - name: burst-6
+      deadline: 10s
+      templateType: NetworkChaos
+      networkChaos:
+        action: loss
+        direction: to
+        loss:
+          loss: '100'
+          correlation: '100'
+        mode: all
+        selector:
+          namespaces:
+            - pulsar-cluster
+          labelSelectors:
+            cluster: pulsar-asp
+            component: broker
+        target:
+          mode: all
+          selector:
+            namespaces:
+              - pulsar-cluster
+            labelSelectors:
+              app: chao-test
+    - name: gap-6
+      deadline: 8s
+      templateType: NetworkChaos
+      networkChaos:
+        action: loss
+        direction: to
+        loss:
+          loss: '0'
+          correlation: '100'
+        mode: all
+        selector:
+          namespaces:
+            - pulsar-cluster
+          labelSelectors:
+            cluster: pulsar-asp
+            component: broker
+        target:
+          mode: all
+          selector:
+            namespaces:
+              - pulsar-cluster
+            labelSelectors:
+              app: chao-test
+    - name: burst-7
+      deadline: 10s
+      templateType: NetworkChaos
+      networkChaos:
+        action: loss
+        direction: to
+        loss:
+          loss: '100'
+          correlation: '100'
+        mode: all
+        selector:
+          namespaces:
+            - pulsar-cluster
+          labelSelectors:
+            cluster: pulsar-asp
+            component: broker
+        target:
+          mode: all
+          selector:
+            namespaces:
+              - pulsar-cluster
+            labelSelectors:
+              app: chao-test
+    - name: gap-7
+      deadline: 8s
+      templateType: NetworkChaos
+      networkChaos:
+        action: loss
+        direction: to
+        loss:
+          loss: '0'
+          correlation: '100'
+        mode: all
+        selector:
+          namespaces:
+            - pulsar-cluster
+          labelSelectors:
+            cluster: pulsar-asp
+            component: broker
+        target:
+          mode: all
+          selector:
+            namespaces:
+              - pulsar-cluster
+            labelSelectors:
+              app: chao-test
+    - name: burst-8
+      deadline: 10s
+      templateType: NetworkChaos
+      networkChaos:
+        action: loss
+        direction: to
+        loss:
+          loss: '100'
+          correlation: '100'
+        mode: all
+        selector:
+          namespaces:
+            - pulsar-cluster
+          labelSelectors:
+            cluster: pulsar-asp
+            component: broker
+        target:
+          mode: all
+          selector:
+            namespaces:
+              - pulsar-cluster
+            labelSelectors:
+              app: chao-test
+    - name: gap-8
+      deadline: 8s
+      templateType: NetworkChaos
+      networkChaos:
+        action: loss
+        direction: to
+        loss:
+          loss: '0'
+          correlation: '100'
+        mode: all
+        selector:
+          namespaces:
+            - pulsar-cluster
+          labelSelectors:
+            cluster: pulsar-asp
+            component: broker
+        target:
+          mode: all
+          selector:
+            namespaces:
+              - pulsar-cluster
+            labelSelectors:
+              app: chao-test
+    - name: burst-9
+      deadline: 10s
+      templateType: NetworkChaos
+      networkChaos:
+        action: loss
+        direction: to
+        loss:
+          loss: '100'
+          correlation: '100'
+        mode: all
+        selector:
+          namespaces:
+            - pulsar-cluster
+          labelSelectors:
+            cluster: pulsar-asp
+            component: broker
+        target:
+          mode: all
+          selector:
+            namespaces:
+              - pulsar-cluster
+            labelSelectors:
+              app: chao-test
+    - name: gap-9
+      deadline: 8s
+      templateType: NetworkChaos
+      networkChaos:
+        action: loss
+        direction: to
+        loss:
+          loss: '0'
+          correlation: '100'
+        mode: all
+        selector:
+          namespaces:
+            - pulsar-cluster
+          labelSelectors:
+            cluster: pulsar-asp
+            component: broker
+        target:
+          mode: all
+          selector:
+            namespaces:
+              - pulsar-cluster
+            labelSelectors:
+              app: chao-test
+    - name: burst-10
+      deadline: 10s
+      templateType: NetworkChaos
+      networkChaos:
+        action: loss
+        direction: to
+        loss:
+          loss: '100'
+          correlation: '100'
+        mode: all
+        selector:
+          namespaces:
+            - pulsar-cluster
+          labelSelectors:
+            cluster: pulsar-asp
+            component: broker
+        target:
+          mode: all
+          selector:
+            namespaces:
+              - pulsar-cluster
+            labelSelectors:
+              app: chao-test
